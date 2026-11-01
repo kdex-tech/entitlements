@@ -513,9 +513,11 @@ def test_validate_entitlement_reason_codes_are_stable():
         "empty",
         "invalid_character",
         "too_many_segments",
+        "invalid_context",
         "empty_resource",
         "empty_verb",
         "placeholder",
+        "non_canonical_encoding",
     ]
 
 

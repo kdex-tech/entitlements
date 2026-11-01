@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import dataclasses
 import enum
 import unicodedata
@@ -47,9 +47,11 @@ class InvalidEntitlementReason(str, enum.Enum):
     EMPTY = "empty"
     INVALID_CHARACTER = "invalid_character"
     TOO_MANY_SEGMENTS = "too_many_segments"
+    INVALID_CONTEXT = "invalid_context"
     EMPTY_RESOURCE = "empty_resource"
     EMPTY_VERB = "empty_verb"
     PLACEHOLDER = "placeholder"
+    NON_CANONICAL_ENCODING = "non_canonical_encoding"
 
 
 class InvalidEntitlementError(ValueError):
@@ -71,11 +73,17 @@ _INVALID_ENTITLEMENT_DETAIL = {
         "must not contain whitespace or control characters",
     InvalidEntitlementReason.TOO_MANY_SEGMENTS:
         "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName",
+    InvalidEntitlementReason.INVALID_CONTEXT:
+        "context must be <resource>:<name>@ with a non-empty resource and name; "
+        "use * for any name",
     InvalidEntitlementReason.EMPTY_RESOURCE: "resource must not be empty",
     InvalidEntitlementReason.EMPTY_VERB: "verb must not be empty",
     InvalidEntitlementReason.PLACEHOLDER:
         "a {placeholder} resourceName is literal text in a held entitlement; "
         "grant the concrete resourceName or a wildcard",
+    InvalidEntitlementReason.NON_CANONICAL_ENCODING:
+        "a name in a contextual entitlement must be canonically encoded; "
+        "see encode_resource_name",
 }
 
 # The Unicode White_Space property. Python exposes no property lookup (and
@@ -94,13 +102,72 @@ def _is_invalid_char(c: str) -> bool:
     return c in _WHITE_SPACE or unicodedata.category(c) in ("Cc", "Cs")
 
 
+def _placeholder_key(name: Optional[str]) -> Optional[str]:
+    """The binding key when `name` has the form "{key}", else None. "{}" is a
+    literal, not a placeholder."""
+    if name is not None and len(name) > 2 and name.startswith("{") and name.endswith("}"):
+        return name[1:-1]
+    return None
+
+
+def _is_wildcard(name: Optional[str]) -> bool:
+    return name in ("*", "")
+
+
+@dataclasses.dataclass(frozen=True)
+class PatternContext:
+    """One link of a contextual pattern's chain: the object its resource lives
+    in (SPEC.md, Contexts). Chains are ordered outermost first."""
+    resource: str
+    name: str
+
+
+def _split_contexts(parts: List[str]) -> Optional[Tuple[Tuple[PatternContext, ...], str]]:
+    """Recognizes the contextual form. `parts` is the string split on ':' and
+    has at least 4 entries. Returns the context chain and the pattern's own
+    resource, or None when some middle segment has no '@' (then the string
+    stays opaque). Each middle segment splits at its LAST '@': a resource never
+    contains '@', so a context name may."""
+    middles = parts[1:-2]
+    if not all("@" in seg for seg in middles):
+        return None
+    contexts = []
+    ctx_resource = parts[0]
+    for seg in middles:
+        name, _, nxt = seg.rpartition("@")
+        contexts.append(PatternContext(resource=ctx_resource, name=name))
+        ctx_resource = nxt
+    return tuple(contexts), ctx_resource
+
+
+def _context_covers(held: Tuple[PatternContext, ...], req: Tuple[PatternContext, ...]) -> bool:
+    """Whether a held context chain covers a required one: held must be an
+    ordered subsequence of req, pair by pair (SPEC.md, Context coverage). A
+    context-less held grant covers every context; a contextual one never
+    covers a context-less requirement. A wildcard context name counts on the
+    held side only."""
+    j = 0
+    for h in held:
+        while j < len(req) and not (
+            h.resource == req[j].resource and (_is_wildcard(h.name) or h.name == req[j].name)
+        ):
+            j += 1
+        if j == len(req):
+            return False
+        j += 1
+    return True
+
+
 @dataclasses.dataclass(frozen=True)
 class Pattern:
-    """Represents a parsed entitlement or requirement pattern."""
+    """Represents a parsed entitlement or requirement pattern. `contexts` is
+    the context chain of a contextual pattern, outermost first; empty for
+    every other form."""
     resource: Optional[str] = None
     name: Optional[str] = None
     verb: Optional[str] = None
     opaque: Optional[str] = None
+    contexts: Tuple[PatternContext, ...] = ()
 
     @classmethod
     def parse(cls, s: str) -> "Pattern":
@@ -109,25 +176,46 @@ class Pattern:
             return cls(resource=parts[0], name=parts[1], verb=parts[2])
         elif len(parts) == 2:
             return cls(resource=parts[0], name="*", verb=parts[1])
-        else:
-            return cls(opaque=s)
+        elif len(parts) >= 4:
+            # Contextual when every middle segment carries an '@', else opaque
+            # (too many colons), exactly as before contexts existed.
+            split = _split_contexts(parts)
+            if split is not None:
+                contexts, resource = split
+                return cls(resource=resource, name=parts[-2], verb=parts[-1], contexts=contexts)
+        return cls(opaque=s)
 
     @property
     def placeholder(self) -> Optional[str]:
         """The binding key when this pattern's resourceName has the form
         "{key}", else None. "{}" is a literal, not a placeholder. Meaningful
         only on the requirement side; held-side placeholders are literal text.
+        Context-name placeholders are not reported here.
         """
-        n = self.name
-        if n is not None and len(n) > 2 and n.startswith("{") and n.endswith("}"):
-            return n[1:-1]
-        return None
+        return _placeholder_key(self.name)
 
     @property
     def is_wildcard_name(self) -> bool:
         """Whether this pattern's resourceName is a wildcard. Note `parse` maps
         the short form (<resource>:<verb>) to name="*"."""
-        return self.opaque is None and self.name in ("*", "")
+        return self.opaque is None and _is_wildcard(self.name)
+
+    @property
+    def _has_wildcard_name(self) -> bool:
+        """Whether the resourceName or any context name is a wildcard: the
+        requirement spellings strict mode rejects."""
+        return self.is_wildcard_name or any(_is_wildcard(c.name) for c in self.contexts)
+
+    @property
+    def _has_any_placeholder(self) -> bool:
+        return self.placeholder is not None or any(
+            _placeholder_key(c.name) is not None for c in self.contexts
+        )
+
+    def _render(self) -> str:
+        """Re-emits a structured pattern as its string form, contexts included."""
+        prefix = "".join(f"{c.resource}:{c.name}@" for c in self.contexts)
+        return f"{prefix}{self.resource}:{self.name}:{self.verb}"
 
     def satisfies(self, required: "Pattern") -> bool:
         # Both opaque: must match exactly
@@ -151,7 +239,9 @@ class Pattern:
         if self.name != required.name and self.name not in ("*", "") and required.name not in ("*", ""):
             return False
 
-        return True
+        # Context: the held chain must cover the required one. Unlike the
+        # resourceName rule above, a wildcard counts on the held side only.
+        return _context_covers(self.contexts, required.contexts)
 
     def dominates(self, requested: "Pattern") -> bool:
         """Reports whether this pattern (as a HELD entitlement) is equal to or
@@ -181,9 +271,11 @@ class Pattern:
             return False
 
         # resourceName: a wildcard is honored ONLY on the held side.
-        if self.name in ("*", ""):
-            return True
-        return self.name == requested.name
+        if not _is_wildcard(self.name) and self.name != requested.name:
+            return False
+
+        # Context: held must cover the requested chain.
+        return _context_covers(self.contexts, requested.contexts)
 
 
 def verify_attenuation(held: List[str], requested: List[str]) -> Optional[str]:
@@ -224,6 +316,58 @@ def compact(entitlements: List[str]) -> List[str]:
         survivors.append(entitlements[i])
         survivor_patterns.append(ep)
     return survivors
+
+
+_HEX = "0123456789ABCDEF"
+
+
+def _must_encode(b: int) -> bool:
+    """The canonical must-encode byte set: controls and space, '%', ':', '{',
+    '}', DEL, and every non-ASCII byte."""
+    return b <= 0x20 or b in (0x25, 0x3A, 0x7B, 0x7D) or b >= 0x7F
+
+
+def _encode_bytes(data: bytes) -> str:
+    return "".join(
+        f"%{_HEX[b >> 4]}{_HEX[b & 0x0F]}" if _must_encode(b) else chr(b) for b in data
+    )
+
+
+def encode_resource_name(name: str) -> str:
+    """Returns the canonical encoding of a resourceName or context name
+    (SPEC.md, Encoding): each must-encode byte of the name's UTF-8 form becomes
+    %XX with upper-case hex, and every other byte, including '/', '@' and '*',
+    stays raw. A name that is exactly "*" encodes as "%2A", so a literal can
+    never become a wildcard.
+
+    The library never decodes a name: matching compares bytes, so every writer
+    of a grant or requirement must produce this form.
+    """
+    if name == "*":
+        return "%2A"
+    return _encode_bytes(name.encode("utf-8"))
+
+
+def is_canonical_resource_name(s: str) -> bool:
+    """Whether `s` is exactly what `encode_resource_name` produces for some
+    name: it percent-decodes cleanly and re-encodes to itself. A wildcard
+    ("*") is not a name, so it is not canonical; "%2A" is."""
+    raw = s.encode("utf-8")
+    decoded = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] != 0x25:
+            decoded.append(raw[i])
+            i += 1
+            continue
+        pair = raw[i + 1:i + 3]
+        if len(pair) != 2 or not all(c in b"0123456789abcdefABCDEF" for c in pair):
+            return False
+        decoded.append(int(pair, 16))
+        i += 3
+    if bytes(decoded) == b"*":
+        return s == "%2A"
+    return _encode_bytes(bytes(decoded)) == s
 
 
 def validate_entitlement(s: str) -> None:
@@ -269,13 +413,69 @@ def _validate(s: str, allow_placeholder: bool) -> None:
         return
     parts = s.split(":")
     if len(parts) > 3:
-        raise invalid(InvalidEntitlementReason.TOO_MANY_SEGMENTS)
+        split = _split_contexts(parts)
+        if split is None:
+            raise invalid(InvalidEntitlementReason.TOO_MANY_SEGMENTS)
+        reason = _validate_contextual(parts, split[0], split[1], allow_placeholder)
+        if reason is not None:
+            raise invalid(reason)
+        return
     if parts[0] == "":
         raise invalid(InvalidEntitlementReason.EMPTY_RESOURCE)
     if parts[-1] == "":
         raise invalid(InvalidEntitlementReason.EMPTY_VERB)
     if not allow_placeholder and len(parts) == 3 and Pattern.parse(s).placeholder is not None:
         raise invalid(InvalidEntitlementReason.PLACEHOLDER)
+
+
+def _validate_contextual(
+    parts: List[str],
+    contexts: Tuple[PatternContext, ...],
+    resource: str,
+    allow_placeholder: bool,
+) -> Optional[InvalidEntitlementReason]:
+    """Checks 4-8 of SPEC.md, Validation, on a contextual string."""
+    if parts[0] == "" or "@" in parts[0]:
+        return InvalidEntitlementReason.INVALID_CONTEXT
+    for i, c in enumerate(contexts):
+        if c.name == "" or (i > 0 and c.resource == ""):
+            return InvalidEntitlementReason.INVALID_CONTEXT
+    if resource == "":
+        return InvalidEntitlementReason.EMPTY_RESOURCE
+    resource_name = parts[-2]
+    if parts[-1] == "":
+        return InvalidEntitlementReason.EMPTY_VERB
+    if not allow_placeholder and (
+        _placeholder_key(resource_name) is not None
+        or any(_placeholder_key(c.name) is not None for c in contexts)
+    ):
+        return InvalidEntitlementReason.PLACEHOLDER
+
+    def is_placeholder(name: str) -> bool:
+        return allow_placeholder and _placeholder_key(name) is not None
+
+    if (
+        not _is_wildcard(resource_name)
+        and not is_placeholder(resource_name)
+        and not is_canonical_resource_name(resource_name)
+    ):
+        return InvalidEntitlementReason.NON_CANONICAL_ENCODING
+    if any(
+        c.name != "*" and not is_placeholder(c.name) and not is_canonical_resource_name(c.name)
+        for c in contexts
+    ):
+        return InvalidEntitlementReason.NON_CANONICAL_ENCODING
+    return None
+
+
+class ParsedEntitlements:
+    """A caller's entitlements, parsed once for reuse across many
+    `EntitlementsChecker.verify_parsed_entitlements` calls."""
+
+    __slots__ = ("_patterns",)
+
+    def __init__(self, patterns: Dict[SecurityScheme, List[Pattern]]):
+        self._patterns = patterns
 
 
 class EntitlementsChecker:
@@ -337,8 +537,7 @@ class EntitlementsChecker:
             for req_set in requirements:
                 for entries in req_set.values():
                     for s in entries:
-                        p = Pattern.parse(s)
-                        if p.placeholder is None and p.is_wildcard_name:
+                        if Pattern.parse(s)._has_wildcard_name:
                             raise WildcardRequirementError(
                                 f"wildcard resourceName is not allowed in requirement {s!r}"
                             )
@@ -350,36 +549,49 @@ class EntitlementsChecker:
                 new_entries: List[str] = []
                 for s in entries:
                     p = Pattern.parse(s)
-                    key = p.placeholder
-                    if key is None:
+                    if not p._has_any_placeholder:
                         new_entries.append(s)
                         continue
-                    if key not in binding:
-                        raise UnboundPlaceholderError(
-                            f"unbound placeholder {key!r} in requirement {s!r}"
-                        )
-                    v = binding[key]
-                    # "" and "*" are the wildcard spelling, not concrete names:
-                    # binding one would widen the requirement to the whole
-                    # class. ":" is rejected too: this port has no pre-parsed
-                    # type and must re-emit the bound pattern as an f-string
-                    # below, which Pattern.parse then re-splits on ":" — a
-                    # bound value containing one would re-split into the wrong
-                    # shape and the pattern would silently become opaque,
-                    # diverging from Go/TypeScript, which construct the
-                    # pattern directly and never re-split it. Rejecting the
-                    # colon here is what keeps all four ports identical. Fail
-                    # like an unbound placeholder in every case.
-                    if v in ("", "*") or ":" in v:
-                        raise InvalidBoundValueError(
-                            f"bound value must not be empty, a wildcard, or "
-                            f"contain ':': {key!r} bound to {v!r} in "
-                            f"requirement {s!r}"
-                        )
-                    new_entries.append(f"{p.resource}:{v}:{p.verb}")
+                    bound = dataclasses.replace(
+                        p,
+                        name=self._bind_name(p.name, binding, s),
+                        contexts=tuple(
+                            PatternContext(c.resource, self._bind_name(c.name, binding, s))
+                            for c in p.contexts
+                        ),
+                    )
+                    new_entries.append(bound._render())
                 new_set[scheme] = new_entries
             out.append(new_set)
         return out
+
+    @staticmethod
+    def _bind_name(name: str, binding: Dict[str, str], s: str) -> str:
+        key = _placeholder_key(name)
+        if key is None:
+            return name
+        if key not in binding:
+            raise UnboundPlaceholderError(
+                f"unbound placeholder {key!r} in requirement {s!r}"
+            )
+        v = binding[key]
+        # "" and "*" are the wildcard spelling, not concrete names: binding one
+        # would widen the requirement to the whole class. ":" is rejected too:
+        # this port has no pre-parsed type and must re-emit the bound pattern
+        # as a string, which Pattern.parse then re-splits on ":" — a bound
+        # value containing one would re-split into the wrong shape and the
+        # pattern would silently become opaque, diverging from Go/TypeScript,
+        # which construct the pattern directly and never re-split it.
+        # Rejecting the colon here is what keeps all four ports identical. A
+        # bound "@" is fine: the last-"@" rule re-parses it. Fail like an
+        # unbound placeholder in every case.
+        if v in ("", "*") or ":" in v:
+            raise InvalidBoundValueError(
+                f"bound value must not be empty, a wildcard, or "
+                f"contain ':': {key!r} bound to {v!r} in "
+                f"requirement {s!r}"
+            )
+        return v
 
     def wildcard_requirements(self, requirements: Requirements) -> List[str]:
         """Returns the requirement strings whose resourceName is a wildcard —
@@ -400,19 +612,29 @@ class EntitlementsChecker:
         for req_set in requirements:
             for entries in req_set.values():
                 for s in entries:
-                    p = Pattern.parse(s)
-                    if p.placeholder is None and p.is_wildcard_name and s not in out:
+                    if Pattern.parse(s)._has_wildcard_name and s not in out:
                         out.append(s)
         return out
+
+    def parse_entitlements(self, user_entitlements: Entitlements) -> ParsedEntitlements:
+        """Parses a caller's entitlements once, for reuse across many
+        verify_parsed_entitlements calls (e.g. one per protected tag)."""
+        return ParsedEntitlements({
+            scheme: [Pattern.parse(e) for e in entries]
+            for scheme, entries in user_entitlements.items()
+        })
 
     def verify(self, user_entitlements: Entitlements, requirements: Requirements) -> bool:
         if not requirements:
             return True
+        return self.verify_parsed_entitlements(self.parse_entitlements(user_entitlements), requirements)
 
-        parsed: Dict[SecurityScheme, List[Pattern]] = {
-            scheme: [Pattern.parse(e) for e in entries]
-            for scheme, entries in user_entitlements.items()
-        }
+    def verify_parsed_entitlements(self, entitlements: ParsedEntitlements, requirements: Requirements) -> bool:
+        """verify against entitlements already parsed by parse_entitlements."""
+        if not requirements:
+            return True
+
+        parsed = entitlements._patterns
         is_anonymous = not parsed or all(not v for v in parsed.values())
 
         for req_set in requirements:
@@ -443,7 +665,7 @@ class EntitlementsChecker:
                 # placeholder was never resolved. Both are unsatisfiable rather
                 # than silently admitted — a held wildcard would match either.
                 if self._strict_requirements and (
-                    req_p.placeholder is not None or req_p.is_wildcard_name
+                    req_p._has_any_placeholder or req_p._has_wildcard_name
                 ):
                     return False
                 satisfied = (
