@@ -30,19 +30,24 @@ type Entitlements map[string][]string
 //   - Medium Form: <resource>::<verb>                (means <resource>:*:<verb>)
 //   - Short Form:  <resource>:<verb>                 (means <resource>:*:<verb>)
 //   - Opaque Form: <resource>                        (not a wildcard, only matches exactly)
+//   - Contextual Form: <ctxResource>:<ctxName>@<resource>:<resourceName>:<verb>
+//     (scoped to the object the resource lives in; chains allowed)
 //
 // Opaque form is intended to support JWT claims and other forms of requirements
 // like HTTP Headers.
 //
+// Contextual form scopes a grant to its parent object, e.g.
+// vector_stores:vs_x@tags:*:read reads every tag in store vs_x. A grant with no
+// context applies in every context; a contextual grant never satisfies a
+// requirement with no context. Releases before 0.7.0 parse a contextual string
+// as opaque, so it fails closed there. See SPEC.md, Contexts.
+//
 // Encoding:
-// resourceName must not contain colons ':' since they would be misinterpreted
-// by the pattern splitting logic. The library does not escape resourceNames -
-// the same string is used on both sides of every match comparison, so callers
-// must use the same form when writing entitlements/requirements as they pass
-// to the Verify*ResourceEntitlements / CalculateResourceRequirements helpers.
-// If a caller's natural resourceName carries a ':', encode it consistently
-// (e.g. url.PathEscape) at the caller's boundary on both the input side and
-// the verification side.
+// A resourceName or context name must not contain a raw ':', since it would be
+// misinterpreted by the pattern splitting logic. The library never decodes or
+// case-folds a name - matching compares bytes - so every writer of a grant or
+// requirement must produce the canonical form: use EncodeResourceName, and
+// IsCanonicalResourceName to check one. See SPEC.md, Encoding.
 //
 // Examples:
 //   - pages:/foo:read - read access to page "foo" (explicit resource name)
@@ -471,7 +476,8 @@ func (ec *EntitlementsChecker) hasParsedEntitlement(entitlementList []entitlemen
 	// resolved. Both are unsatisfiable rather than silently admitted — a held
 	// wildcard would otherwise match either one.
 	if ec.strictRequirements && requirement.isPattern {
-		if requirement.placeholder != "" || isWildcardName(requirement.resourceName) {
+		if requirement.hasPlaceholder() || isWildcardName(requirement.resourceName) ||
+			requirement.hasWildcardContext() {
 			return false
 		}
 	}
@@ -512,50 +518,63 @@ func (ec *EntitlementsChecker) parsePattern(s string) entitlementPattern {
 		return p
 	}
 
-	// 2. Optimization: If no colon is present, it's definitely an opaque form.
-	// This avoids the allocation of strings.Split for simple strings.
-	if !strings.Contains(s, ":") {
-		p = entitlementPattern{
-			raw:       s,
-			isPattern: false,
-		}
-	} else {
-		parts := strings.Split(s, ":")
+	p = parse(s)
 
-		// short syntax was used <resource>:<verb> which is equal to <resource>::<verb>, or <resource>:*:<verb>
-		if len(parts) == 2 {
-			p = entitlementPattern{
-				raw:          s,
-				resource:     parts[0],
-				resourceName: "",
-				verb:         parts[1],
-				isPattern:    true,
-			}
-		} else if len(parts) == 3 {
-			p = entitlementPattern{
-				raw:          s,
-				resource:     parts[0],
-				resourceName: parts[1],
-				verb:         parts[2],
-				isPattern:    true,
-				placeholder:  placeholderKey(parts[1]),
-			}
-		} else {
-			// Opaque form or invalid structure (e.g. too many colons)
-			p = entitlementPattern{
-				raw:       s,
-				isPattern: false,
-			}
-		}
-	}
-
-	// 3. Store in cache if there is room
+	// 2. Store in cache if there is room
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
 	if len(ec.cache) < maxCacheSize {
 		ec.cache[s] = p
 	}
 	return p
+}
+
+// parse is the pure, uncached parser shared by request-time matching
+// (through parsePattern's intern cache) and by Dominates.
+func parse(s string) entitlementPattern {
+	// If no colon is present, it's definitely an opaque form. This avoids the
+	// allocation of strings.Split for simple strings.
+	if !strings.Contains(s, ":") {
+		return entitlementPattern{raw: s}
+	}
+
+	parts := strings.Split(s, ":")
+	switch {
+	case len(parts) == 2:
+		// short syntax <resource>:<verb> is equal to <resource>::<verb>, or <resource>:*:<verb>
+		return entitlementPattern{
+			raw:       s,
+			resource:  parts[0],
+			verb:      parts[1],
+			isPattern: true,
+		}
+	case len(parts) == 3:
+		return entitlementPattern{
+			raw:          s,
+			resource:     parts[0],
+			resourceName: parts[1],
+			verb:         parts[2],
+			isPattern:    true,
+			placeholder:  placeholderKey(parts[1]),
+		}
+	}
+
+	// Four or more segments: contextual when every middle segment carries an
+	// '@', else opaque (too many colons), exactly as before contexts existed.
+	contexts, resource, ok := splitContexts(parts)
+	if !ok {
+		return entitlementPattern{raw: s}
+	}
+	n := len(parts)
+	return entitlementPattern{
+		raw:          s,
+		resource:     resource,
+		resourceName: parts[n-2],
+		verb:         parts[n-1],
+		isPattern:    true,
+		placeholder:  placeholderKey(parts[n-2]),
+		contexts:     contexts,
+	}
 }
 
 func (ec *EntitlementsChecker) satisfiesAndRequirements(entitlements map[string][]entitlementPattern, requirement map[string][]entitlementPattern, isAnonymousCaller bool) bool {
@@ -596,6 +615,9 @@ type entitlementPattern struct {
 	// Meaningful only on the requirement side; held-side placeholders are
 	// literal text.
 	placeholder string
+	// contexts is the context chain of a contextual pattern, outermost first;
+	// nil for every other form (SPEC.md, Contexts).
+	contexts []patternContext
 }
 
 // ErrUnboundPlaceholder is returned by BindRequirements when a requirement
@@ -792,36 +814,31 @@ func Dominates(held, requested string) bool {
 		return true
 	}
 
-	hp := strings.Split(held, ":")
-	if len(hp) == 2 { // short form <resource>:<verb> == <resource>:*:<verb>
-		hp = []string{hp[0], "", hp[1]}
-	}
-	rp := strings.Split(requested, ":")
-	if len(rp) == 2 {
-		rp = []string{rp[0], "", rp[1]}
-	}
+	h, r := parse(held), parse(requested)
 
 	// Opaque or malformed: only exact match (handled above) dominates.
-	if len(hp) != 3 || len(rp) != 3 {
+	if !h.isPattern || !r.isPattern {
 		return false
 	}
 
 	// Resource type must match.
-	if hp[0] != rp[0] {
+	if h.resource != r.resource {
 		return false
 	}
 
 	// Verb: held "all" dominates any; otherwise verbs must match. A requested
 	// "all" is NOT dominated by a specific held verb.
-	if hp[2] != "all" && hp[2] != rp[2] {
+	if h.verb != "all" && h.verb != r.verb {
 		return false
 	}
 
 	// resourceName: a wildcard is honored ONLY on the held side.
-	if hp[1] == "" || hp[1] == "*" {
-		return true
+	if !isWildcardName(h.resourceName) && h.resourceName != r.resourceName {
+		return false
 	}
-	return hp[1] == rp[1]
+
+	// Context: held must cover the requested chain, wildcards held-side only.
+	return contextCovers(h.contexts, r.contexts)
 }
 
 // VerifyAttenuation returns ("", true) when every requested entitlement is
@@ -910,10 +927,13 @@ func (ep entitlementPattern) matches(req entitlementPattern) bool {
 
 	// Check resource name with wildcard support
 	// Empty string or "*" in either side means all resources
-	if ep.resourceName == "" || ep.resourceName == "*" || req.resourceName == "" || req.resourceName == "*" {
-		return true
+	nameOK := ep.resourceName == "" || ep.resourceName == "*" || req.resourceName == "" || req.resourceName == "*" ||
+		ep.resourceName == req.resourceName
+	if !nameOK {
+		return false
 	}
 
-	// Specific resource name must match
-	return ep.resourceName == req.resourceName
+	// Context: the held chain must cover the required one. Unlike the
+	// resourceName rule above, a wildcard counts on the held side only.
+	return contextCovers(ep.contexts, req.contexts)
 }
