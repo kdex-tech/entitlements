@@ -1,6 +1,9 @@
 package entitlements
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // patternContext is one link of a contextual pattern's chain: the object its
 // resource lives in (SPEC.md, Contexts). Chains are ordered outermost first.
@@ -65,6 +68,26 @@ func pairCovers(h, r patternContext) bool {
 	return h.resource == r.resource && (isWildcardName(h.name) || h.name == r.name)
 }
 
+// hasWildcardName reports whether a structured pattern's resourceName or any
+// of its context names is a wildcard: the requirement spellings strict mode
+// rejects. A {placeholder} is never a wildcard.
+func (ep entitlementPattern) hasWildcardName() bool {
+	return ep.isPattern && (isWildcardName(ep.resourceName) || ep.hasWildcardContext())
+}
+
+// bindValue resolves one placeholder for BindRequirements, with the same
+// errors for every placeholder position (resourceName or context name).
+func bindValue(b Binding, key, raw string) (string, error) {
+	v, ok := b[key]
+	if !ok {
+		return "", fmt.Errorf("%w: %q in requirement %q", ErrUnboundPlaceholder, key, raw)
+	}
+	if isWildcardName(v) || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: %q bound to %q in requirement %q", ErrInvalidBoundValue, key, v, raw)
+	}
+	return v, nil
+}
+
 // hasWildcardContext reports whether any context name is a wildcard.
 func (ep entitlementPattern) hasWildcardContext() bool {
 	for _, c := range ep.contexts {
@@ -73,6 +96,24 @@ func (ep entitlementPattern) hasWildcardContext() bool {
 		}
 	}
 	return false
+}
+
+// render rebuilds a structured pattern's string from its parts, contexts
+// included. Used where a pattern is constructed rather than parsed.
+func (ep entitlementPattern) render() string {
+	var sb strings.Builder
+	for _, c := range ep.contexts {
+		sb.WriteString(c.resource)
+		sb.WriteByte(':')
+		sb.WriteString(c.name)
+		sb.WriteByte('@')
+	}
+	sb.WriteString(ep.resource)
+	sb.WriteByte(':')
+	sb.WriteString(ep.resourceName)
+	sb.WriteByte(':')
+	sb.WriteString(ep.verb)
+	return sb.String()
 }
 
 // hasPlaceholder reports whether the resourceName or any context name is a

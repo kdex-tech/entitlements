@@ -2,6 +2,7 @@ package entitlements
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 
@@ -110,6 +111,63 @@ func TestConformance_Canonical(t *testing.T) {
 	for _, row := range loadConformance(t).Canonical {
 		t.Run(row.Input, func(t *testing.T) {
 			assert.Equal(t, row.Expect, IsCanonicalResourceName(row.Input))
+		})
+	}
+}
+
+func TestConformance_Bind(t *testing.T) {
+	for _, row := range loadConformance(t).Bind {
+		t.Run(row.Name, func(t *testing.T) {
+			ec := NewEntitlementsChecker(nil, "bearer", false).WithStrictRequirements(row.Strict)
+			reqs := ec.ParseRequirements(Requirements{{"bearer": {row.Requirement}}})
+			bound, err := ec.BindRequirements(reqs, Binding(row.Binding))
+			if row.Error != "" {
+				require.Error(t, err)
+				code := ""
+				switch {
+				case errors.Is(err, ErrUnboundPlaceholder):
+					code = "unbound_placeholder"
+				case errors.Is(err, ErrInvalidBoundValue):
+					code = "invalid_bound_value"
+				case errors.Is(err, ErrWildcardRequirement):
+					code = "wildcard_requirement"
+				}
+				assert.Equal(t, row.Error, code, err.Error())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, row.Expect, bound.patterns[0]["bearer"][0].raw)
+		})
+	}
+}
+
+func TestConformance_WildcardRequirements(t *testing.T) {
+	for _, row := range loadConformance(t).WildcardRequirements {
+		t.Run(row.Name, func(t *testing.T) {
+			ec := NewEntitlementsChecker(nil, "bearer", false)
+			got := ec.WildcardRequirements(Requirements{{"bearer": row.Requirements}})
+			assert.Equal(t, row.Expect, got)
+		})
+	}
+}
+
+func TestConformance_Validate(t *testing.T) {
+	reason := func(err error) *string {
+		if err == nil {
+			return nil
+		}
+		var ie *InvalidEntitlementError
+		if !errors.As(err, &ie) {
+			s := "not an InvalidEntitlementError: " + err.Error()
+			return &s
+		}
+		s := string(ie.Reason)
+		return &s
+	}
+	for _, row := range loadConformance(t).Validate {
+		t.Run(row.Name, func(t *testing.T) {
+			assert.Equal(t, row.Entitlement, reason(ValidateEntitlement(row.Input)), "entitlement")
+			assert.Equal(t, row.Requirement, reason(ValidateRequirement(row.Input)), "requirement")
 		})
 	}
 }

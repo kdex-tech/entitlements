@@ -188,7 +188,7 @@ func (ec *EntitlementsChecker) ParseRequirements(requirements Requirements) Pars
 			patterns := make([]entitlementPattern, len(list))
 			for j, s := range list {
 				patterns[j] = ec.parsePattern(s)
-				if patterns[j].placeholder != "" {
+				if patterns[j].hasPlaceholder() {
 					hasPlaceholder = true
 				}
 			}
@@ -235,7 +235,7 @@ func (ec *EntitlementsChecker) BindRequirements(reqs ParsedRequirements, b Bindi
 		for _, set := range reqs.patterns {
 			for _, list := range set {
 				for _, p := range list {
-					if p.isPattern && p.placeholder == "" && isWildcardName(p.resourceName) {
+					if p.hasWildcardName() {
 						return ParsedRequirements{}, fmt.Errorf("%w: %q",
 							ErrWildcardRequirement, p.raw)
 					}
@@ -254,29 +254,42 @@ func (ec *EntitlementsChecker) BindRequirements(reqs ParsedRequirements, b Bindi
 		for scheme, list := range set {
 			newList := make([]entitlementPattern, len(list))
 			for j, p := range list {
-				if p.placeholder == "" {
+				if !p.hasPlaceholder() {
 					newList[j] = p
 					continue
-				}
-				v, ok := b[p.placeholder]
-				if !ok {
-					return ParsedRequirements{}, fmt.Errorf("%w: %q in requirement %q",
-						ErrUnboundPlaceholder, p.placeholder, p.raw)
-				}
-				if isWildcardName(v) || strings.Contains(v, ":") {
-					return ParsedRequirements{}, fmt.Errorf("%w: %q bound to %q in requirement %q",
-						ErrInvalidBoundValue, p.placeholder, v, p.raw)
 				}
 				// Construct directly rather than re-parsing: a bound value
 				// containing ':' would otherwise be re-split into the wrong
 				// shape. Callers encode such values at their boundary.
-				newList[j] = entitlementPattern{
-					raw:          p.resource + ":" + v + ":" + p.verb,
+				np := entitlementPattern{
 					resource:     p.resource,
-					resourceName: v,
+					resourceName: p.resourceName,
 					verb:         p.verb,
 					isPattern:    true,
 				}
+				if p.placeholder != "" {
+					v, err := bindValue(b, p.placeholder, p.raw)
+					if err != nil {
+						return ParsedRequirements{}, err
+					}
+					np.resourceName = v
+				}
+				if len(p.contexts) > 0 {
+					np.contexts = make([]patternContext, len(p.contexts))
+					for k, c := range p.contexts {
+						np.contexts[k] = patternContext{resource: c.resource, name: c.name}
+						if c.placeholder == "" {
+							continue
+						}
+						v, err := bindValue(b, c.placeholder, p.raw)
+						if err != nil {
+							return ParsedRequirements{}, err
+						}
+						np.contexts[k].name = v
+					}
+				}
+				np.raw = np.render()
+				newList[j] = np
 			}
 			newSet[scheme] = newList
 		}
@@ -303,7 +316,7 @@ func (ec *EntitlementsChecker) WildcardRequirements(reqs Requirements) []string 
 		for _, list := range set {
 			for _, s := range list {
 				p := ec.parsePattern(s)
-				if !p.isPattern || p.placeholder != "" || !isWildcardName(p.resourceName) {
+				if !p.hasWildcardName() {
 					continue
 				}
 				if _, dup := seen[s]; dup {
@@ -476,8 +489,7 @@ func (ec *EntitlementsChecker) hasParsedEntitlement(entitlementList []entitlemen
 	// resolved. Both are unsatisfiable rather than silently admitted — a held
 	// wildcard would otherwise match either one.
 	if ec.strictRequirements && requirement.isPattern {
-		if requirement.hasPlaceholder() || isWildcardName(requirement.resourceName) ||
-			requirement.hasWildcardContext() {
+		if requirement.hasPlaceholder() || requirement.hasWildcardName() {
 			return false
 		}
 	}
@@ -660,14 +672,23 @@ const (
 	// InvalidEntitlementCharacter: the string contains a control character
 	// (Unicode Cc) or a White_Space character, or is not valid UTF-8.
 	InvalidEntitlementCharacter InvalidEntitlementReason = "invalid_character"
-	// InvalidEntitlementTooManySegments: more than 3 ':'-separated segments.
+	// InvalidEntitlementTooManySegments: more than 3 ':'-separated segments,
+	// and not the contextual form.
 	InvalidEntitlementTooManySegments InvalidEntitlementReason = "too_many_segments"
+	// InvalidEntitlementInvalidContext: a contextual form whose outermost
+	// context resource is empty or contains '@', whose context name is empty,
+	// or whose intermediate context resource is empty.
+	InvalidEntitlementInvalidContext InvalidEntitlementReason = "invalid_context"
 	// InvalidEntitlementEmptyResource: a structured form with an empty resource.
 	InvalidEntitlementEmptyResource InvalidEntitlementReason = "empty_resource"
 	// InvalidEntitlementEmptyVerb: a structured form with an empty verb.
 	InvalidEntitlementEmptyVerb InvalidEntitlementReason = "empty_verb"
-	// InvalidEntitlementPlaceholder: the resourceName is a {placeholder}.
+	// InvalidEntitlementPlaceholder: the resourceName, or a context name, is a
+	// {placeholder}.
 	InvalidEntitlementPlaceholder InvalidEntitlementReason = "placeholder"
+	// InvalidEntitlementNonCanonicalEncoding: a name in a contextual form is
+	// not canonically encoded (see EncodeResourceName).
+	InvalidEntitlementNonCanonicalEncoding InvalidEntitlementReason = "non_canonical_encoding"
 )
 
 // InvalidEntitlementError is returned by ValidateEntitlement. It carries the
@@ -699,17 +720,23 @@ func (r InvalidEntitlementReason) detail() string {
 		return "verb must not be empty"
 	case InvalidEntitlementPlaceholder:
 		return "a {placeholder} resourceName is literal text in a held entitlement; grant the concrete resourceName or a wildcard"
+	case InvalidEntitlementInvalidContext:
+		return "context must be <resource>:<name>@ with a non-empty resource and name; use * for any name"
+	case InvalidEntitlementNonCanonicalEncoding:
+		return "a name in a contextual entitlement must be canonically encoded; see EncodeResourceName"
 	}
 	return string(r)
 }
 
 // ValidateEntitlement reports whether s is a well-formed HELD entitlement: an
-// opaque scope (no ':'), <resource>:<verb>, or <resource>:<resourceName>:<verb>.
-// It returns nil, or an *InvalidEntitlementError naming the first failed check
-// in this order: empty; a control (Cc) or White_Space character, or invalid
-// UTF-8; more than 3 segments; an empty resource; an empty verb; a
-// {placeholder} resourceName. An empty resourceName stays legal
-// ("apitokens::mint"), as do wildcards and the verb "all".
+// opaque scope (no ':'), <resource>:<verb>, <resource>:<resourceName>:<verb>,
+// or the contextual form. It returns nil, or an *InvalidEntitlementError naming
+// the first failed check in this order: empty; a control (Cc) or White_Space
+// character, or invalid UTF-8; more than 3 segments and not contextual; an
+// invalid context; an empty resource; an empty verb; a {placeholder}
+// resourceName or context name; a non-canonical name in a contextual form. An
+// empty resourceName stays legal ("apitokens::mint"), as do wildcards and the
+// verb "all". Strings of at most 3 segments get no new rejections in 0.7.0.
 //
 // Verification deliberately parses leniently (see parsePattern): a malformed
 // string becomes an opaque scope or a pattern that never matches. This is the
@@ -755,7 +782,14 @@ func validate(s string, allowPlaceholder bool) error {
 	}
 	parts := strings.Split(s, ":")
 	if len(parts) > 3 {
-		return invalid(InvalidEntitlementTooManySegments)
+		contexts, resource, ok := splitContexts(parts)
+		if !ok {
+			return invalid(InvalidEntitlementTooManySegments)
+		}
+		if r := validateContextual(parts, contexts, resource, allowPlaceholder); r != "" {
+			return invalid(r)
+		}
+		return nil
 	}
 	if parts[0] == "" {
 		return invalid(InvalidEntitlementEmptyResource)
@@ -767,6 +801,47 @@ func validate(s string, allowPlaceholder bool) error {
 		return invalid(InvalidEntitlementPlaceholder)
 	}
 	return nil
+}
+
+// validateContextual runs checks 4-8 of SPEC.md, Validation, on a contextual
+// string, returning the first failed reason or "".
+func validateContextual(parts []string, contexts []patternContext, resource string, allowPlaceholder bool) InvalidEntitlementReason {
+	if parts[0] == "" || strings.Contains(parts[0], "@") {
+		return InvalidEntitlementInvalidContext
+	}
+	for i, c := range contexts {
+		if c.name == "" || (i > 0 && c.resource == "") {
+			return InvalidEntitlementInvalidContext
+		}
+	}
+	if resource == "" {
+		return InvalidEntitlementEmptyResource
+	}
+	n := len(parts)
+	resourceName := parts[n-2]
+	if parts[n-1] == "" {
+		return InvalidEntitlementEmptyVerb
+	}
+	if !allowPlaceholder {
+		if placeholderKey(resourceName) != "" {
+			return InvalidEntitlementPlaceholder
+		}
+		for _, c := range contexts {
+			if c.placeholder != "" {
+				return InvalidEntitlementPlaceholder
+			}
+		}
+	}
+	isPlaceholder := func(name string) bool { return allowPlaceholder && placeholderKey(name) != "" }
+	if !isWildcardName(resourceName) && !isPlaceholder(resourceName) && !IsCanonicalResourceName(resourceName) {
+		return InvalidEntitlementNonCanonicalEncoding
+	}
+	for _, c := range contexts {
+		if c.name != "*" && !isPlaceholder(c.name) && !IsCanonicalResourceName(c.name) {
+			return InvalidEntitlementNonCanonicalEncoding
+		}
+	}
+	return ""
 }
 
 // placeholderKey returns the binding key when resourceName has the form
