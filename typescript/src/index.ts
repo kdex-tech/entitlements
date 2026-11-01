@@ -86,9 +86,11 @@ export type InvalidEntitlementReason =
   | "empty"
   | "invalid_character"
   | "too_many_segments"
+  | "invalid_context"
   | "empty_resource"
   | "empty_verb"
-  | "placeholder";
+  | "placeholder"
+  | "non_canonical_encoding";
 
 /** Thrown by `validateEntitlement`: the offending string and why. */
 export class InvalidEntitlementError extends Error {
@@ -109,11 +111,15 @@ const INVALID_ENTITLEMENT_DETAIL: Record<InvalidEntitlementReason, string> = {
   invalid_character: "must not contain whitespace or control characters",
   too_many_segments:
     "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName",
+  invalid_context:
+    "context must be <resource>:<name>@ with a non-empty resource and name; use * for any name",
   empty_resource: "resource must not be empty",
   empty_verb: "verb must not be empty",
   placeholder:
     "a {placeholder} resourceName is literal text in a held entitlement; " +
     "grant the concrete resourceName or a wildcard",
+  non_canonical_encoding:
+    "a name in a contextual entitlement must be canonically encoded; see encodeResourceName",
 };
 
 /** Cc (control), Cs (an unpaired surrogate: not well-formed Unicode), or the
@@ -139,6 +145,17 @@ function isWildcardName(n: string): boolean {
   return n === "" || n === "*";
 }
 
+/**
+ * One link of a contextual pattern's chain: the object its resource lives in
+ * (SPEC.md, Contexts). Chains are ordered outermost first.
+ */
+interface PatternContext {
+  resource: string;
+  name: string;
+  /** Binding key when name is "{key}", else "". Requirement-side only. */
+  placeholder: string;
+}
+
 interface EntitlementPattern {
   raw: string;
   resource: string;
@@ -147,6 +164,66 @@ interface EntitlementPattern {
   isPattern: boolean;
   /** Binding key when resourceName is "{key}", else "". Requirement-side only. */
   placeholder: string;
+  /** The context chain of a contextual pattern, outermost first; empty otherwise. */
+  contexts: PatternContext[];
+}
+
+const NO_CONTEXTS: PatternContext[] = [];
+
+/**
+ * Recognizes the contextual form. `parts` is the string split on ':' and has
+ * at least 4 entries. Returns the context chain and the pattern's own
+ * resource, or null when some middle segment has no '@' (then the string stays
+ * opaque). Each middle segment splits at its LAST '@': a resource never
+ * contains '@', so a context name may.
+ */
+function splitContexts(parts: string[]): { contexts: PatternContext[]; resource: string } | null {
+  const middles = parts.slice(1, -2);
+  if (!middles.every((seg) => seg.includes("@"))) return null;
+  const contexts: PatternContext[] = [];
+  let ctxResource = parts[0]!;
+  for (const seg of middles) {
+    const at = seg.lastIndexOf("@");
+    const name = seg.slice(0, at);
+    contexts.push({ resource: ctxResource, name, placeholder: placeholderKey(name) });
+    ctxResource = seg.slice(at + 1);
+  }
+  return { contexts, resource: ctxResource };
+}
+
+/**
+ * Whether a held context chain covers a required one: held must be an ordered
+ * subsequence of req, pair by pair (SPEC.md, Context coverage). A context-less
+ * held grant covers every context; a contextual one never covers a
+ * context-less requirement. A wildcard context name counts on the held side
+ * only.
+ */
+function contextCovers(held: PatternContext[], req: PatternContext[]): boolean {
+  let j = 0;
+  for (const h of held) {
+    while (j < req.length && !(h.resource === req[j]!.resource && (isWildcardName(h.name) || h.name === req[j]!.name))) {
+      j++;
+    }
+    if (j === req.length) return false;
+    j++;
+  }
+  return true;
+}
+
+/** Whether the resourceName or any context name is a wildcard. */
+function hasWildcardName(p: EntitlementPattern): boolean {
+  return p.isPattern && (isWildcardName(p.resourceName) || p.contexts.some((c) => isWildcardName(c.name)));
+}
+
+/** Whether the resourceName or any context name is a {placeholder}. */
+function hasAnyPlaceholder(p: EntitlementPattern): boolean {
+  return p.placeholder !== "" || p.contexts.some((c) => c.placeholder !== "");
+}
+
+/** Rebuilds a structured pattern's string, contexts included. */
+function render(p: EntitlementPattern): string {
+  const prefix = p.contexts.map((c) => `${c.resource}:${c.name}@`).join("");
+  return `${prefix}${p.resource}:${p.resourceName}:${p.verb}`;
 }
 
 /** Parsed entitlements held for reuse across multiple verifications. */
@@ -184,23 +261,30 @@ function matches(ep: EntitlementPattern, req: EntitlementPattern): boolean {
     return false;
   }
 
-  // Wildcard resource name on either side matches.
-  if (
+  // Wildcard resource name on either side matches; otherwise resource names
+  // must match exactly.
+  const nameOK =
     ep.resourceName === "" ||
     ep.resourceName === "*" ||
     req.resourceName === "" ||
-    req.resourceName === "*"
-  ) {
-    return true;
+    req.resourceName === "*" ||
+    ep.resourceName === req.resourceName;
+  if (!nameOK) {
+    return false;
   }
 
-  // Otherwise, resource names must match exactly.
-  return ep.resourceName === req.resourceName;
+  // Context: the held chain must cover the required one. Unlike the
+  // resourceName rule above, a wildcard counts on the held side only.
+  return contextCovers(ep.contexts, req.contexts);
+}
+
+function opaque(s: string): EntitlementPattern {
+  return { raw: s, resource: "", resourceName: "", verb: "", isPattern: false, placeholder: "", contexts: NO_CONTEXTS };
 }
 
 function parsePattern(s: string): EntitlementPattern {
   if (!s.includes(":")) {
-    return { raw: s, resource: "", resourceName: "", verb: "", isPattern: false, placeholder: "" };
+    return opaque(s);
   }
 
   const parts = s.split(":");
@@ -213,6 +297,7 @@ function parsePattern(s: string): EntitlementPattern {
       verb: parts[1]!,
       isPattern: true,
       placeholder: "",
+      contexts: NO_CONTEXTS,
     };
   } else if (parts.length === 3) {
     return {
@@ -222,11 +307,26 @@ function parsePattern(s: string): EntitlementPattern {
       verb: parts[2]!,
       isPattern: true,
       placeholder: placeholderKey(parts[1]!),
+      contexts: NO_CONTEXTS,
     };
   }
 
-  // Too many colons → treat as opaque (matches Go behavior).
-  return { raw: s, resource: "", resourceName: "", verb: "", isPattern: false, placeholder: "" };
+  // Four or more segments: contextual when every middle segment carries an
+  // '@', else too many colons → opaque, exactly as before contexts existed.
+  const split = splitContexts(parts);
+  if (split === null) {
+    return opaque(s);
+  }
+  const n = parts.length;
+  return {
+    raw: s,
+    resource: split.resource,
+    resourceName: parts[n - 2]!,
+    verb: parts[n - 1]!,
+    isPattern: true,
+    placeholder: placeholderKey(parts[n - 2]!),
+    contexts: split.contexts,
+  };
 }
 
 /**
@@ -261,10 +361,12 @@ function dominates(ep: EntitlementPattern, req: EntitlementPattern): boolean {
   }
 
   // resourceName: a wildcard is honored ONLY on the held side.
-  if (ep.resourceName === "" || ep.resourceName === "*") {
-    return true;
+  if (!isWildcardName(ep.resourceName) && ep.resourceName !== req.resourceName) {
+    return false;
   }
-  return ep.resourceName === req.resourceName;
+
+  // Context: held must cover the requested chain.
+  return contextCovers(ep.contexts, req.contexts);
 }
 
 /**
@@ -361,12 +463,96 @@ function validate(s: string, allowPlaceholder: boolean): void {
 
   if (!s.includes(":")) return;
   const parts = s.split(":");
-  if (parts.length > 3) throw invalid("too_many_segments");
+  if (parts.length > 3) {
+    const split = splitContexts(parts);
+    if (split === null) throw invalid("too_many_segments");
+    const reason = validateContextual(parts, split.contexts, split.resource, allowPlaceholder);
+    if (reason !== null) throw invalid(reason);
+    return;
+  }
   if (parts[0] === "") throw invalid("empty_resource");
   if (parts[parts.length - 1] === "") throw invalid("empty_verb");
   if (!allowPlaceholder && parts.length === 3 && placeholderKey(parts[1]!) !== "") {
     throw invalid("placeholder");
   }
+}
+
+/** Checks 4-8 of SPEC.md, Validation, on a contextual string. */
+function validateContextual(
+  parts: string[],
+  contexts: PatternContext[],
+  resource: string,
+  allowPlaceholder: boolean,
+): InvalidEntitlementReason | null {
+  if (parts[0] === "" || parts[0]!.includes("@")) return "invalid_context";
+  if (contexts.some((c, i) => c.name === "" || (i > 0 && c.resource === ""))) return "invalid_context";
+  if (resource === "") return "empty_resource";
+  const n = parts.length;
+  const resourceName = parts[n - 2]!;
+  if (parts[n - 1] === "") return "empty_verb";
+  if (!allowPlaceholder && (placeholderKey(resourceName) !== "" || contexts.some((c) => c.placeholder !== ""))) {
+    return "placeholder";
+  }
+  const isPlaceholder = (name: string) => allowPlaceholder && placeholderKey(name) !== "";
+  if (!isWildcardName(resourceName) && !isPlaceholder(resourceName) && !isCanonicalResourceName(resourceName)) {
+    return "non_canonical_encoding";
+  }
+  if (contexts.some((c) => c.name !== "*" && !isPlaceholder(c.name) && !isCanonicalResourceName(c.name))) {
+    return "non_canonical_encoding";
+  }
+  return null;
+}
+
+const HEX = "0123456789ABCDEF";
+
+/** The canonical must-encode byte set: controls and space, '%', ':', '{', '}', DEL, and every non-ASCII byte. */
+function mustEncode(b: number): boolean {
+  return b <= 0x20 || b === 0x25 || b === 0x3a || b === 0x7b || b === 0x7d || b >= 0x7f;
+}
+
+function encodeBytes(bytes: Uint8Array | number[]): string {
+  let out = "";
+  for (const b of bytes) {
+    out += mustEncode(b) ? `%${HEX[b >> 4]}${HEX[b & 0x0f]}` : String.fromCharCode(b);
+  }
+  return out;
+}
+
+/**
+ * Returns the canonical encoding of a resourceName or context name (SPEC.md,
+ * Encoding): each must-encode byte of the name's UTF-8 form becomes %XX with
+ * upper-case hex, and every other byte, including '/', '@' and '*', stays raw.
+ * A name that is exactly "*" encodes as "%2A", so a literal can never become a
+ * wildcard.
+ *
+ * The library never decodes a name: matching compares bytes, so every writer
+ * of a grant or requirement must produce this form.
+ */
+export function encodeResourceName(name: string): string {
+  if (name === "*") return "%2A";
+  return encodeBytes(new TextEncoder().encode(name));
+}
+
+/**
+ * Whether `s` is exactly what `encodeResourceName` produces for some name: it
+ * percent-decodes cleanly and re-encodes to itself. A wildcard ("*") is not a
+ * name, so it is not canonical; "%2A" is.
+ */
+export function isCanonicalResourceName(s: string): boolean {
+  const raw = new TextEncoder().encode(s);
+  const decoded: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== 0x25) {
+      decoded.push(raw[i]!);
+      continue;
+    }
+    const pair = String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0);
+    if (!/^[0-9a-fA-F]{2}$/.test(pair)) return false;
+    decoded.push(parseInt(pair, 16));
+    i += 2;
+  }
+  if (decoded.length === 1 && decoded[0] === 0x2a) return s === "%2A";
+  return encodeBytes(decoded) === s;
 }
 
 function isAnonymousCallerPatterns(
@@ -453,7 +639,7 @@ export class EntitlementsChecker {
       for (const list of Object.values(set)) {
         for (const s of list) {
           const p = this.parsePattern(s);
-          if (!p.isPattern || p.placeholder !== "" || !isWildcardName(p.resourceName)) continue;
+          if (!hasWildcardName(p)) continue;
           if (seen.has(s)) continue;
           seen.add(s);
           out.push(s);
@@ -478,7 +664,7 @@ export class EntitlementsChecker {
       for (const set of reqs.patterns) {
         for (const list of Object.values(set)) {
           for (const p of list) {
-            if (p.isPattern && p.placeholder === "" && isWildcardName(p.resourceName)) {
+            if (hasWildcardName(p)) {
               throw new WildcardRequirementError(
                 `wildcard resourceName is not allowed in requirement "${p.raw}"`,
               );
@@ -496,38 +682,46 @@ export class EntitlementsChecker {
       const newSet: Record<string, EntitlementPattern[]> = {};
       for (const [scheme, list] of Object.entries(set)) {
         newSet[scheme] = list.map((p) => {
-          if (p.placeholder === "") return p;
-          const v = binding[p.placeholder];
-          if (v === undefined) {
-            throw new UnboundPlaceholderError(
-              `unbound placeholder "${p.placeholder}" in requirement "${p.raw}"`,
-            );
-          }
-          // "" and "*" are the wildcard spelling, not concrete names: binding
-          // one would widen the requirement to the whole class. A ':' is
-          // rejected too: although this port constructs the pattern directly
-          // below (see the comment there) rather than re-parsing it, Rust and
-          // Python have no pre-parsed type and must re-emit the bound pattern
-          // as a string that gets re-parsed — a value containing ':' would
-          // re-split into the wrong shape there and become opaque. Rejecting
-          // the colon here as well is what keeps all four ports identical
-          // instead of only the two that build the pattern directly. Fail
-          // like an unbound placeholder in every case.
-          if (isWildcardName(v) || v.includes(":")) {
-            throw new InvalidBoundValueError(
-              `bound value must not be empty, a wildcard, or contain ':': "${p.placeholder}" bound to "${v}" in requirement "${p.raw}"`,
-            );
-          }
+          if (!hasAnyPlaceholder(p)) return p;
+          const bindName = (name: string, key: string): string => {
+            if (key === "") return name;
+            const v = binding[key];
+            if (v === undefined) {
+              throw new UnboundPlaceholderError(`unbound placeholder "${key}" in requirement "${p.raw}"`);
+            }
+            // "" and "*" are the wildcard spelling, not concrete names: binding
+            // one would widen the requirement to the whole class. A ':' is
+            // rejected too: although this port constructs the pattern directly
+            // below rather than re-parsing it, Rust and Python have no
+            // pre-parsed type and must re-emit the bound pattern as a string
+            // that gets re-parsed — a value containing ':' would re-split into
+            // the wrong shape there and become opaque. Rejecting the colon here
+            // as well is what keeps all four ports identical. Fail like an
+            // unbound placeholder in every case.
+            if (isWildcardName(v) || v.includes(":")) {
+              throw new InvalidBoundValueError(
+                `bound value must not be empty, a wildcard, or contain ':': "${key}" bound to "${v}" in requirement "${p.raw}"`,
+              );
+            }
+            return v;
+          };
           // Construct directly rather than re-parsing: a bound value containing
           // ':' would otherwise be re-split into the wrong shape.
-          return {
-            raw: `${p.resource}:${v}:${p.verb}`,
+          const np: EntitlementPattern = {
+            raw: "",
             resource: p.resource,
-            resourceName: v,
+            resourceName: bindName(p.resourceName, p.placeholder),
             verb: p.verb,
             isPattern: true,
             placeholder: "",
+            contexts: p.contexts.map((c) => ({
+              resource: c.resource,
+              name: bindName(c.name, c.placeholder),
+              placeholder: "",
+            })),
           };
+          np.raw = render(np);
+          return np;
         });
       }
       return newSet;
@@ -584,7 +778,7 @@ export class EntitlementsChecker {
       for (const [scheme, list] of Object.entries(req)) {
         next[scheme] = list.map((s) => {
           const p = this.parsePattern(s);
-          if (p.placeholder !== "") {
+          if (hasAnyPlaceholder(p)) {
             hasPlaceholder = true;
           }
           return p;
@@ -696,7 +890,7 @@ export class EntitlementsChecker {
     if (
       this.strictRequirements &&
       requirement.isPattern &&
-      (requirement.placeholder !== "" || isWildcardName(requirement.resourceName))
+      (hasAnyPlaceholder(requirement) || hasWildcardName(requirement))
     ) {
       return false;
     }
