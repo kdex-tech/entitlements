@@ -65,14 +65,21 @@ pub enum InvalidEntitlementReason {
     /// The string contains a control character (Unicode Cc) or a White_Space
     /// character.
     InvalidCharacter,
-    /// More than 3 ':'-separated segments.
+    /// More than 3 ':'-separated segments, and not the contextual form.
     TooManySegments,
+    /// A contextual form whose outermost context resource is empty or
+    /// contains '@', whose context name is empty, or whose intermediate
+    /// context resource is empty.
+    InvalidContext,
     /// A structured form with an empty resource.
     EmptyResource,
     /// A structured form with an empty verb.
     EmptyVerb,
-    /// The resourceName is a {placeholder}.
+    /// The resourceName, or a context name, is a {placeholder}.
     Placeholder,
+    /// A name in a contextual form is not canonically encoded (see
+    /// `encode_resource_name`).
+    NonCanonicalEncoding,
 }
 
 impl InvalidEntitlementReason {
@@ -82,9 +89,11 @@ impl InvalidEntitlementReason {
             Self::Empty => "empty",
             Self::InvalidCharacter => "invalid_character",
             Self::TooManySegments => "too_many_segments",
+            Self::InvalidContext => "invalid_context",
             Self::EmptyResource => "empty_resource",
             Self::EmptyVerb => "empty_verb",
             Self::Placeholder => "placeholder",
+            Self::NonCanonicalEncoding => "non_canonical_encoding",
         }
     }
 
@@ -95,10 +104,16 @@ impl InvalidEntitlementReason {
             Self::TooManySegments => {
                 "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName"
             }
+            Self::InvalidContext => {
+                "context must be <resource>:<name>@ with a non-empty resource and name; use * for any name"
+            }
             Self::EmptyResource => "resource must not be empty",
             Self::EmptyVerb => "verb must not be empty",
             Self::Placeholder => {
                 "a {placeholder} resourceName is literal text in a held entitlement; grant the concrete resourceName or a wildcard"
+            }
+            Self::NonCanonicalEncoding => {
+                "a name in a contextual entitlement must be canonically encoded; see encode_resource_name"
             }
         }
     }
@@ -125,14 +140,25 @@ impl std::fmt::Display for InvalidEntitlementError {
 
 impl std::error::Error for InvalidEntitlementError {}
 
+/// One link of a contextual pattern's chain: the object its resource lives
+/// in (SPEC.md, Contexts). Chains are ordered outermost first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternContext {
+    pub resource: String,
+    pub name: String,
+}
+
 /// A parsed representation of an entitlement or requirement pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
-    /// Long form: <resource>:<resourceName>:<verb>
+    /// Long form: <resource>:<resourceName>:<verb>, optionally scoped by a
+    /// context chain (`contexts`, outermost first; empty for every
+    /// non-contextual form).
     Structured {
         resource: String,
         name: String,
         verb: String,
+        contexts: Vec<PatternContext>,
     },
     /// Opaque form: <string>
     Opaque(String),
@@ -188,7 +214,15 @@ impl Pattern {
         }
         let parts: Vec<&str> = s.split(':').collect();
         if parts.len() > 3 {
-            return invalid(InvalidEntitlementReason::TooManySegments);
+            return match split_contexts(&parts) {
+                None => invalid(InvalidEntitlementReason::TooManySegments),
+                Some((contexts, resource)) => {
+                    match validate_contextual(&parts, &contexts, &resource, allow_placeholder) {
+                        Some(reason) => invalid(reason),
+                        None => Ok(()),
+                    }
+                }
+            };
         }
         if parts[0].is_empty() {
             return invalid(InvalidEntitlementReason::EmptyResource);
@@ -202,7 +236,10 @@ impl Pattern {
         Ok(())
     }
 
-    /// Parses a pattern string into a Pattern enum.
+    /// Parses a pattern string into a Pattern enum. Four or more segments
+    /// are the contextual form when every middle segment carries an '@'
+    /// (SPEC.md, Contexts), and opaque otherwise, exactly as before contexts
+    /// existed.
     pub fn parse(s: &str) -> Self {
         let parts: Vec<&str> = s.split(':').collect();
         match parts.len() {
@@ -210,11 +247,22 @@ impl Pattern {
                 resource: parts[0].to_string(),
                 name: parts[1].to_string(),
                 verb: parts[2].to_string(),
+                contexts: Vec::new(),
             },
             2 => Self::Structured {
                 resource: parts[0].to_string(),
                 name: "*".to_string(),
                 verb: parts[1].to_string(),
+                contexts: Vec::new(),
+            },
+            n if n >= 4 => match split_contexts(&parts) {
+                Some((contexts, resource)) => Self::Structured {
+                    resource,
+                    name: parts[n - 2].to_string(),
+                    verb: parts[n - 1].to_string(),
+                    contexts,
+                },
+                None => Self::Opaque(s.to_string()),
             },
             _ => Self::Opaque(s.to_string()),
         }
@@ -223,14 +271,10 @@ impl Pattern {
     /// Returns the binding key when this pattern's resourceName has the form
     /// "{key}", else None. "{}" is a literal resourceName, not a placeholder.
     /// Meaningful only on the requirement side; held-side placeholders are
-    /// literal text.
+    /// literal text. Context-name placeholders are not reported here.
     pub fn placeholder(&self) -> Option<&str> {
         match self {
-            Self::Structured { name, .. }
-                if name.len() > 2 && name.starts_with('{') && name.ends_with('}') =>
-            {
-                Some(&name[1..name.len() - 1])
-            }
+            Self::Structured { name, .. } => placeholder_key(name),
             _ => None,
         }
     }
@@ -238,7 +282,45 @@ impl Pattern {
     /// Reports whether this pattern's resourceName is a wildcard. Note `parse`
     /// maps the short form (<resource>:<verb>) to `name: "*"`.
     pub fn is_wildcard_name(&self) -> bool {
-        matches!(self, Self::Structured { name, .. } if name.is_empty() || name == "*")
+        matches!(self, Self::Structured { name, .. } if is_wildcard(name))
+    }
+
+    /// The context chain, outermost first; empty for every non-contextual form.
+    fn contexts(&self) -> &[PatternContext] {
+        match self {
+            Self::Structured { contexts, .. } => contexts,
+            Self::Opaque(_) => &[],
+        }
+    }
+
+    /// Whether the resourceName or any context name is a wildcard: the
+    /// requirement spellings strict mode rejects. A {placeholder} is never a
+    /// wildcard.
+    fn has_wildcard_name(&self) -> bool {
+        self.is_wildcard_name() || self.contexts().iter().any(|c| is_wildcard(&c.name))
+    }
+
+    /// Whether the resourceName or any context name is a {placeholder}.
+    fn has_any_placeholder(&self) -> bool {
+        self.placeholder().is_some() || self.contexts().iter().any(|c| placeholder_key(&c.name).is_some())
+    }
+
+    /// Re-emits a structured pattern as its string form, contexts included.
+    fn render(&self) -> String {
+        match self {
+            Self::Structured { resource, name, verb, contexts } => {
+                let mut out = String::new();
+                for c in contexts {
+                    out.push_str(&c.resource);
+                    out.push(':');
+                    out.push_str(&c.name);
+                    out.push('@');
+                }
+                out.push_str(&format!("{resource}:{name}:{verb}"));
+                out
+            }
+            Self::Opaque(s) => s.clone(),
+        }
     }
 
     /// Checks if this pattern (as an entitlement) satisfies the required pattern.
@@ -250,11 +332,13 @@ impl Pattern {
                     resource: er,
                     name: en,
                     verb: ev,
+                    contexts: ec,
                 },
                 Self::Structured {
                     resource: rr,
                     name: rn,
                     verb: rv,
+                    contexts: rc,
                 },
             ) => {
                 // Resource types must match
@@ -272,7 +356,10 @@ impl Pattern {
                     return false;
                 }
 
-                true
+                // Context: the held chain must cover the required one. Unlike
+                // the resourceName rule above, a wildcard counts on the held
+                // side only.
+                context_covers(ec, rc)
             }
             // Mixed forms only match exactly if they are identical strings (unlikely given parse logic)
             _ => false,
@@ -295,11 +382,13 @@ impl Pattern {
                     resource: hr,
                     name: hn,
                     verb: hv,
+                    contexts: hc,
                 },
                 Self::Structured {
                     resource: rr,
                     name: rn,
                     verb: rv,
+                    contexts: rc,
                 },
             ) => {
                 // Resource type must match.
@@ -314,10 +403,12 @@ impl Pattern {
                 }
 
                 // resourceName: a wildcard is honored ONLY on the held side.
-                if hn.is_empty() || hn == "*" {
-                    return true;
+                if !is_wildcard(hn) && hn != rn {
+                    return false;
                 }
-                hn == rn
+
+                // Context: held must cover the requested chain.
+                context_covers(hc, rc)
             }
             // Mixed forms never dominate.
             _ => false,
@@ -373,6 +464,179 @@ impl Pattern {
         }
         survivors
     }
+}
+
+/// Returns the binding key when a name has the form "{key}", else None.
+/// "{}" is a literal name, not a placeholder.
+fn placeholder_key(name: &str) -> Option<&str> {
+    if name.len() > 2 && name.starts_with('{') && name.ends_with('}') {
+        Some(&name[1..name.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Whether a name is a wildcard ("*" or empty).
+fn is_wildcard(name: &str) -> bool {
+    name.is_empty() || name == "*"
+}
+
+/// Recognizes the contextual form. `parts` is the string split on ':' and has
+/// at least 4 entries. Returns the context chain and the pattern's own
+/// resource, or None when some middle segment has no '@' (then the string
+/// stays opaque). Each middle segment splits at its LAST '@': a resource never
+/// contains '@', so a context name may.
+fn split_contexts(parts: &[&str]) -> Option<(Vec<PatternContext>, String)> {
+    let middles = &parts[1..parts.len() - 2];
+    if !middles.iter().all(|seg| seg.contains('@')) {
+        return None;
+    }
+    let mut contexts = Vec::with_capacity(middles.len());
+    let mut ctx_resource = parts[0].to_string();
+    for seg in middles {
+        let (name, next) = seg.rsplit_once('@').expect("checked above");
+        contexts.push(PatternContext {
+            resource: ctx_resource,
+            name: name.to_string(),
+        });
+        ctx_resource = next.to_string();
+    }
+    Some((contexts, ctx_resource))
+}
+
+/// Checks 4-8 of SPEC.md, Validation, on a contextual string.
+fn validate_contextual(
+    parts: &[&str],
+    contexts: &[PatternContext],
+    resource: &str,
+    allow_placeholder: bool,
+) -> Option<InvalidEntitlementReason> {
+    if parts[0].is_empty() || parts[0].contains('@') {
+        return Some(InvalidEntitlementReason::InvalidContext);
+    }
+    for (i, c) in contexts.iter().enumerate() {
+        if c.name.is_empty() || (i > 0 && c.resource.is_empty()) {
+            return Some(InvalidEntitlementReason::InvalidContext);
+        }
+    }
+    if resource.is_empty() {
+        return Some(InvalidEntitlementReason::EmptyResource);
+    }
+    let n = parts.len();
+    let resource_name = parts[n - 2];
+    if parts[n - 1].is_empty() {
+        return Some(InvalidEntitlementReason::EmptyVerb);
+    }
+    if !allow_placeholder
+        && (placeholder_key(resource_name).is_some()
+            || contexts.iter().any(|c| placeholder_key(&c.name).is_some()))
+    {
+        return Some(InvalidEntitlementReason::Placeholder);
+    }
+    let is_placeholder = |name: &str| allow_placeholder && placeholder_key(name).is_some();
+    if !is_wildcard(resource_name) && !is_placeholder(resource_name) && !is_canonical_resource_name(resource_name) {
+        return Some(InvalidEntitlementReason::NonCanonicalEncoding);
+    }
+    if contexts
+        .iter()
+        .any(|c| c.name != "*" && !is_placeholder(&c.name) && !is_canonical_resource_name(&c.name))
+    {
+        return Some(InvalidEntitlementReason::NonCanonicalEncoding);
+    }
+    None
+}
+
+/// Whether a held context chain covers a required one: held must be an
+/// ordered subsequence of req, pair by pair (SPEC.md, Context coverage). A
+/// context-less held grant covers every context; a contextual one never
+/// covers a context-less requirement. Taking the earliest match for each held
+/// link is enough to decide whether held embeds in req.
+fn context_covers(held: &[PatternContext], req: &[PatternContext]) -> bool {
+    let mut j = 0;
+    for h in held {
+        while j < req.len() && !pair_covers(h, &req[j]) {
+            j += 1;
+        }
+        if j == req.len() {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// A wildcard context name counts on the held side only.
+fn pair_covers(h: &PatternContext, r: &PatternContext) -> bool {
+    h.resource == r.resource && (is_wildcard(&h.name) || h.name == r.name)
+}
+
+/// The canonical must-encode byte set: controls and space, '%', ':', '{',
+/// '}', DEL, and every non-ASCII byte.
+fn must_encode(b: u8) -> bool {
+    b <= 0x20 || b == b'%' || b == b':' || b == b'{' || b == b'}' || b >= 0x7F
+}
+
+fn encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if must_encode(b) {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Returns the canonical encoding of a resourceName or context name
+/// (SPEC.md, Encoding): each must-encode byte of the name's UTF-8 form
+/// becomes %XX with upper-case hex, and every other byte, including '/', '@'
+/// and '*', stays raw. A name that is exactly "*" encodes as "%2A", so a
+/// literal can never become a wildcard.
+///
+/// The library never decodes a name: matching compares bytes, so every writer
+/// of a grant or requirement must produce this form.
+pub fn encode_resource_name(name: &str) -> String {
+    if name == "*" {
+        return "%2A".to_string();
+    }
+    encode_bytes(name.as_bytes())
+}
+
+/// Reports whether `s` is exactly what `encode_resource_name` produces for
+/// some name: it percent-decodes cleanly and re-encodes to itself. A
+/// wildcard ("*") is not a name, so it is not canonical; "%2A" is.
+pub fn is_canonical_resource_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+            (Some(hi), Some(lo)) => decoded.push((hi << 4 | lo) as u8),
+            _ => return false,
+        }
+        i += 3;
+    }
+    if decoded == b"*" {
+        return s == "%2A";
+    }
+    encode_bytes(&decoded) == s
+}
+
+/// A caller's entitlements, parsed once for reuse across many verifications
+/// (`EntitlementsChecker::parse_entitlements`).
+#[derive(Debug, Clone)]
+pub struct ParsedEntitlements {
+    patterns: HashMap<String, Vec<Pattern>>,
 }
 
 /// The main entitlements checker.
@@ -450,8 +714,7 @@ impl EntitlementsChecker {
             for set in reqs {
                 for list in set.values() {
                     for s in list {
-                        let p = Pattern::parse(s);
-                        if p.placeholder().is_none() && p.is_wildcard_name() {
+                        if Pattern::parse(s).has_wildcard_name() {
                             return Err(BindError::WildcardRequirement(s.clone()));
                         }
                     }
@@ -468,34 +731,55 @@ impl EntitlementsChecker {
                 let mut new_list = Vec::with_capacity(list.len());
                 for s in list {
                     let p = Pattern::parse(s);
-                    match p.placeholder() {
-                        None => new_list.push(s.clone()),
-                        Some(key) => {
-                            let v = b
-                                .get(key)
-                                .ok_or_else(|| BindError::UnboundPlaceholder(s.clone()))?;
-                            // "" and "*" are the wildcard spelling, not concrete
-                            // names: binding one would widen the requirement to
-                            // the whole class. A ':' is rejected too: this port
-                            // has no pre-parsed type and must re-emit the bound
-                            // pattern as a string below, which `Pattern::parse`
-                            // then re-splits on ':' — a bound value containing
-                            // one would re-split into the wrong shape and the
-                            // pattern would silently become opaque, diverging
-                            // from Go/TypeScript, which construct the pattern
-                            // directly and never re-split it. Rejecting the
-                            // colon here is what keeps all four ports identical.
-                            // Fail like an unbound placeholder in every case.
-                            if v.is_empty() || v == "*" || v.contains(':') {
-                                return Err(BindError::InvalidBoundValue(s.clone()));
-                            }
-                            match &p {
-                                Pattern::Structured { resource, verb, .. } => {
-                                    new_list.push(format!("{resource}:{v}:{verb}"))
+                    if !p.has_any_placeholder() {
+                        new_list.push(s.clone());
+                        continue;
+                    }
+                    // "" and "*" are the wildcard spelling, not concrete
+                    // names: binding one would widen the requirement to the
+                    // whole class. A ':' is rejected too: this port has no
+                    // pre-parsed type and must re-emit the bound pattern as a
+                    // string below, which `Pattern::parse` then re-splits on
+                    // ':' — a bound value containing one would re-split into
+                    // the wrong shape and the pattern would silently become
+                    // opaque, diverging from Go/TypeScript, which construct
+                    // the pattern directly and never re-split it. Rejecting
+                    // the colon here is what keeps all four ports identical.
+                    // A bound '@' is fine: the last-'@' rule re-parses it.
+                    // Fail like an unbound placeholder in every case.
+                    let bind = |name: &str| -> Result<String, BindError> {
+                        match placeholder_key(name) {
+                            None => Ok(name.to_string()),
+                            Some(key) => {
+                                let v = b
+                                    .get(key)
+                                    .ok_or_else(|| BindError::UnboundPlaceholder(s.clone()))?;
+                                if v.is_empty() || v == "*" || v.contains(':') {
+                                    return Err(BindError::InvalidBoundValue(s.clone()));
                                 }
-                                Pattern::Opaque(_) => unreachable!("placeholder implies Structured"),
+                                Ok(v.clone())
                             }
                         }
+                    };
+                    match &p {
+                        Pattern::Structured { resource, name, verb, contexts } => {
+                            let bound = Pattern::Structured {
+                                resource: resource.clone(),
+                                name: bind(name)?,
+                                verb: verb.clone(),
+                                contexts: contexts
+                                    .iter()
+                                    .map(|c| {
+                                        Ok(PatternContext {
+                                            resource: c.resource.clone(),
+                                            name: bind(&c.name)?,
+                                        })
+                                    })
+                                    .collect::<Result<_, BindError>>()?,
+                            };
+                            new_list.push(bound.render());
+                        }
+                        Pattern::Opaque(_) => unreachable!("placeholder implies Structured"),
                     }
                 }
                 new_set.insert(scheme.clone(), new_list);
@@ -523,8 +807,7 @@ impl EntitlementsChecker {
         for set in reqs {
             for list in set.values() {
                 for s in list {
-                    let p = Pattern::parse(s);
-                    if p.placeholder().is_none() && p.is_wildcard_name() && !out.contains(s) {
+                    if Pattern::parse(s).has_wildcard_name() && !out.contains(s) {
                         out.push(s.clone());
                     }
                 }
@@ -533,21 +816,36 @@ impl EntitlementsChecker {
         out
     }
 
+    /// Parses a caller's entitlements once, for reuse across many
+    /// `verify_parsed_entitlements` calls (e.g. one per protected tag).
+    pub fn parse_entitlements(&self, user_entitlements: &Entitlements) -> ParsedEntitlements {
+        ParsedEntitlements {
+            patterns: user_entitlements
+                .iter()
+                .map(|(scheme, list)| (scheme.clone(), list.iter().map(|s| Pattern::parse(s)).collect()))
+                .collect(),
+        }
+    }
+
     /// Verifies if the user's entitlements satisfy any of the requirements.
     pub fn verify(&self, user_entitlements: &Entitlements, requirements: &Requirements) -> bool {
         if requirements.is_empty() {
             return true;
         }
+        self.verify_parsed_entitlements(&self.parse_entitlements(user_entitlements), requirements)
+    }
 
-        let parsed: HashMap<String, Vec<Pattern>> = user_entitlements
-            .iter()
-            .map(|(scheme, list)| (scheme.clone(), list.iter().map(|s| Pattern::parse(s)).collect()))
-            .collect();
+    /// `verify` against entitlements already parsed by `parse_entitlements`.
+    pub fn verify_parsed_entitlements(&self, entitlements: &ParsedEntitlements, requirements: &Requirements) -> bool {
+        if requirements.is_empty() {
+            return true;
+        }
 
+        let parsed = &entitlements.patterns;
         let is_anonymous = parsed.is_empty() || parsed.values().all(|v| v.is_empty());
 
         for req_set in requirements {
-            if self.verify_set(&parsed, req_set, is_anonymous) {
+            if self.verify_set(parsed, req_set, is_anonymous) {
                 return true;
             }
         }
@@ -584,9 +882,7 @@ impl EntitlementsChecker {
                 // wildcard requirement is an illegal spelling and an unbound
                 // placeholder was never resolved. Both are unsatisfiable rather
                 // than silently admitted — a held wildcard would match either.
-                if self.strict_requirements
-                    && (req_p.placeholder().is_some() || req_p.is_wildcard_name())
-                {
+                if self.strict_requirements && (req_p.has_any_placeholder() || req_p.has_wildcard_name()) {
                     return false;
                 }
 
@@ -646,7 +942,8 @@ mod tests {
             Pattern::Structured {
                 resource: "pages".to_string(),
                 name: "/foo".to_string(),
-                verb: "read".to_string()
+                verb: "read".to_string(),
+                contexts: vec![]
             }
         );
         assert_eq!(
@@ -654,7 +951,8 @@ mod tests {
             Pattern::Structured {
                 resource: "pages".to_string(),
                 name: "*".to_string(),
-                verb: "read".to_string()
+                verb: "read".to_string(),
+                contexts: vec![]
             }
         );
         assert_eq!(Pattern::parse("admin"), Pattern::Opaque("admin".to_string()));
