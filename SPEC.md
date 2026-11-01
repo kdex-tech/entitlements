@@ -16,10 +16,38 @@ Entitlements and requirements can be represented in four forms:
   - Shorthand for `<resource>:*:<verb>`.
   - Matches a specific action on all instances of a resource type.
   - Example: `pages:read`
+- **Contextual Form**: `<ctxResource>:<ctxName>@[<ctxResource>:<ctxName>@...]<resource>:<resourceName>:<verb>`
+  - A long- or medium-form pattern scoped to the object(s) its resource lives in.
+  - The context chain is ordered outermost first.
+  - Example: `vector_stores:vs_x@tags:vis%3Amembers:read`, `vector_stores:vs_x@tags::read`, `tenants:t1@vector_stores:vs_x@tags:*:read`
+  - See *Contexts* below.
 - **Opaque Form**: `<string>`
   - A simple string that does not contain colons (or does not follow the pattern structure).
   - Matches only exactly.
   - Example: `admin`, `email`
+
+### Contexts
+A context names the object a resource instance lives in, so a grant can be scoped to one object (one store's tags) rather than applying deployment-wide.
+
+**Parsing.** Split the string on `:` into segments `s[0..n-1]`:
+
+| condition | parse |
+|---|---|
+| no `:` | opaque |
+| `n` = 2 or 3 | short or long form. A `@` anywhere is ordinary text: `users:alice@example.com:read` is a long-form pattern. |
+| `n` ≥ 4 and every middle segment `s[1..n-3]` contains `@` | contextual |
+| `n` ≥ 4 otherwise | opaque |
+
+For a contextual string:
+- `s[0]` is the outermost context resource.
+- Each middle segment splits at its **last** `@` into `<context name>@<next resource>`. A resource never contains `@`, so a context name may: `users:alice@x.com@docs:d1:read`.
+- The next resource of the last middle segment is the pattern's resource. `s[n-2]` is its resourceName and `s[n-1]` its verb.
+
+There is no contextual short form: `tags:read@vector_stores:vs_x` has three segments and is the long-form pattern with resourceName `read@vector_stores` and verb `vs_x`.
+
+**Compatibility.** Versions before 0.7.0 parse every contextual string as opaque, so a contextual grant grants nothing to an older checker (it fails closed). Every string of at most three segments parses exactly as before.
+
+**Context names** follow the resourceName rules on the **held** side: `*` or empty is a wildcard. On the **requirement** side a context wildcard never widens a match (see *Pattern Matching Rules*), and it is illegal under strict mode. A context name may be a `{placeholder}`.
 
 ### Wildcards
 - `*` can be used as a `<resourceName>` to represent all instances of a resource.
@@ -49,9 +77,9 @@ resource being addressed" and "authority over the class as a whole". Placeholder
 now carry the former meaning, so strict mode rejects the latter spelling.
 
 **Strict mode** (`WithStrictRequirements` / `with_strict_requirements` /
-`withStrictRequirements`) rejects a requirement whose `resourceName` is `*` or
-empty — including the short (`<resource>:<verb>`) and medium
-(`<resource>::<verb>`) forms, which are wildcards by definition. It defaults to
+`withStrictRequirements`) rejects a requirement whose `resourceName` — or any
+context name — is `*` or empty, including the short (`<resource>:<verb>`) and
+medium (`<resource>::<verb>`) forms, which are wildcards by definition. It defaults to
 **false**; a future major version defaults it to **true**. It never applies to
 entitlements, where wildcards remain legal.
 
@@ -102,14 +130,21 @@ Held-side placeholders are meaningless and are treated as literal text.
   superset without knowing the requirement.
 - Multiple distinct placeholders in one requirement set are permitted; each is
   bound by name. An unbound one among them still errors.
-- Under strict mode, a wildcard `resourceName` in a requirement is an error here.
+- Under strict mode, a wildcard `resourceName` or context name in a requirement
+  is an error here.
+- **Contexts.** Every placeholder in a requirement — its `resourceName` and each
+  context name (`vector_stores:{vector_store_id}@tags:{tag}:read`) — is bound,
+  under the same rules: unbound is an error, and `""`, `*` or a value
+  containing `:` is an error. A bound value may contain `@`; the last-`@` rule
+  re-parses it correctly in the ports that re-emit strings.
 
 Binding operates on whatever each port's verification consumes: the pre-parsed
 type in Go and TypeScript, raw `Requirements` in Rust and Python (which parse
 inline and have no pre-parsed type).
 
 `wildcardRequirements(requirements)` returns the requirement strings whose
-`resourceName` is a wildcard — the spellings strict mode rejects outright.
+`resourceName` or any context name is a wildcard — the spellings strict mode
+rejects outright.
 Results are de-duplicated and in first-seen order.
 
 It is a migration inventory, not a complete strict-mode pre-flight: strict also
@@ -123,7 +158,15 @@ idiom. Use it to inventory what remains to migrate before enabling strict mode.
 All language ports MUST produce identical results.
 
 ### Encoding
-The `resourceName` should be URL-encoded (e.g., `url.PathEscape` in Go) if it contains colons `:` to prevent misinterpretation during pattern splitting.
+A `:` inside a resourceName or context name would be misread as a segment separator, so names are percent-encoded. The library never decodes or case-folds a name: matching compares bytes, so writers must produce the **canonical** encoding.
+
+**Must-encode bytes:** `0x00–0x20`, `%` (0x25), `:` (0x3A), `{` (0x7B), `}` (0x7D), `0x7F`, and `0x80–0xFF`.
+
+- `encodeResourceName(name)` writes each must-encode byte of the name's UTF-8 encoding as `%XX` with **upper-case** hex, and leaves every other byte raw, including `/`, `@` and `*`.
+- A name that is exactly `*` encodes as `%2A`, so a literal name can never become a wildcard.
+- `isCanonicalResourceName(s)` is true iff `s` percent-decodes cleanly (every `%` is followed by two hex digits) and `encodeResourceName(decoded) == s`. So `vis%3Amembers` is canonical; `vis%3amembers` (lower-case hex), `a%2Fb` (over-encoded) and `*` (a wildcard, not a name) are not.
+
+Go `EncodeResourceName` / `IsCanonicalResourceName`, Rust and Python `encode_resource_name` / `is_canonical_resource_name`, TypeScript `encodeResourceName` / `isCanonicalResourceName`. Validation enforces canonical encoding only on contextual strings (see *Validation*).
 
 ## Data Structures
 
@@ -152,6 +195,30 @@ A list of maps representing alternative security requirement sets (OR'd). Within
      - If the requirement resource name is empty or `*`, it matches all resource names in entitlements.
        **Deprecated**: this direction is what strict mode rejects. See *Requirement Forms*.
      - Otherwise, the resource names must match exactly.
+   - **Context**: `contextCovers(contexts(E), contexts(R))` must hold (below).
+     Under strict mode, a requirement with a wildcard or placeholder context
+     name matches nothing, as for its resourceName.
+
+#### Context coverage
+One predicate decides context for both matching and dominance:
+
+```
+contextCovers(held, req):
+  if held is empty: return true          # a context-less grant applies in every context
+  j = 0
+  for h in held:                         # held must be an ordered subsequence of req
+    while j < len(req) and not pairCovers(h, req[j]): j++
+    if j == len(req): return false
+    j++
+  return true
+
+pairCovers(h, r) = h.resource == r.resource and (h.name is "*" or "" or h.name == r.name)
+```
+
+- A held grant with no context applies everywhere: `tags:*:read` satisfies `vector_stores:vs_x@tags:a:read`.
+- A held contextual grant never satisfies a requirement with no context.
+- A grant held on an enclosing object applies to everything inside it: `vector_stores:vs_x@tags:*:read` satisfies `tenants:t1@vector_stores:vs_x@tags:a:read`.
+- A wildcard counts only on the held side, so a requirement context name `*` is satisfied only by a held wildcard context.
 
 ### Verification Flow
 1. If requirements are empty, verification succeeds.
@@ -172,7 +239,8 @@ A held entitlement `H` **dominates** a requested entitlement `R` if and only if:
 3. both are in structured form and ALL of:
    - `resource(H) == resource(R)`, AND
    - `verb(H) == all` OR `verb(H) == verb(R)`, AND
-   - `resourceName(H)` is a wildcard (`*` or empty) OR `resourceName(H) == resourceName(R)`.
+   - `resourceName(H)` is a wildcard (`*` or empty) OR `resourceName(H) == resourceName(R)`, AND
+   - `contextCovers(contexts(H), contexts(R))` (see *Context coverage*).
 
 Mixed opaque/structured forms never dominate. A **specific** held grant does NOT dominate a **wildcard** request (e.g. `vector_stores:X:write` does not dominate `vector_stores:*:write` or `vector_stores::write`) — this is what prevents privilege escalation during minting. A **wildcard** held grant DOES dominate a specific request. A held verb of `all` dominates any requested verb; a requested verb of `all` is dominated only by a held verb of `all`.
 
@@ -222,7 +290,8 @@ A held entitlement is well-formed if and only if it is one of:
 - an **opaque** scope: no `:`;
 - `<resource>:<verb>`;
 - `<resource>:<resourceName>:<verb>` (an empty `resourceName` is legal:
-  `apitokens::mint` is the medium form).
+  `apitokens::mint` is the medium form);
+- a **contextual** form (see *Contexts*).
 
 The checks run in this order, and the first failure is reported. Each failure has
 a stable **reason code**, identical in every port, so a caller can return it in a
@@ -232,10 +301,14 @@ a stable **reason code**, identical in every port, so a caller can return it in 
 |---|---|---|
 | 1 | `empty` | `s` is the empty string |
 | 2 | `invalid_character` | `s` contains a character with Unicode general category `Cc` (control), a character with the Unicode `White_Space` property, or is not well-formed Unicode (invalid UTF-8, or an unpaired surrogate) |
-| 3 | `too_many_segments` | `s` has more than 3 `:`-separated segments. A `:` inside a `resourceName` must be URL-encoded (see *Encoding*) |
-| 4 | `empty_resource` | a structured form has an empty `resource` (`:read`, `:x:read`) |
-| 5 | `empty_verb` | a structured form has an empty `verb` (`users:`, `users:*:`) |
-| 6 | `placeholder` | the `resourceName` is a `{placeholder}` (as defined in *Requirement Forms*; `{}` is a literal and stays legal) |
+| 3 | `too_many_segments` | `s` has more than 3 `:`-separated segments and is not contextual. A `:` inside a name must be percent-encoded (see *Encoding*) |
+| 4 | `invalid_context` | contextual only: the outermost context resource is empty or contains `@`, a context name is empty (use `*` for any), or an intermediate context resource is empty |
+| 5 | `empty_resource` | a structured form has an empty `resource` (`:read`, `:x:read`, `vector_stores:vs_x@:a:read`) |
+| 6 | `empty_verb` | a structured form has an empty `verb` (`users:`, `users:*:`) |
+| 7 | `placeholder` | the `resourceName`, or any context name, is a `{placeholder}` (as defined in *Requirement Forms*; `{}` is a literal and stays legal) |
+| 8 | `non_canonical_encoding` | contextual only: a name is not canonically encoded (see *Encoding*). Checked: the `resourceName` unless it is a wildcard, and each context name unless it is `*`. `validateRequirement` skips placeholder names |
+
+Strings of at most three segments get no new rejections in 0.7.0.
 
 A held `{placeholder}` is rejected because placeholders are a requirement-side
 concept: on the held side it is literal text (see *Requirement Forms*), so a stored
@@ -249,9 +322,9 @@ the verb `all` are legal, because they are meaningful held-side grants.
 `validateRequirement(s)` is the same check for a **requirement** string, such as
 an entry of an OpenAPI `security` block or of an operation extension that
 declares requirements. It runs the same checks, in the same order, with the same
-reason codes, except that a `{placeholder}` `resourceName` is legal: on the
-requirement side it is the hole `bindRequirements` fills. The `placeholder`
-reason is therefore never reported by `validateRequirement`. Go
+reason codes, except that a `{placeholder}` `resourceName` or context name is
+legal: on the requirement side it is the hole `bindRequirements` fills. The
+`placeholder` reason is therefore never reported by `validateRequirement`. Go
 `ValidateRequirement`, Rust `Pattern::validate_requirement`, Python
 `validate_requirement`, TypeScript `validateRequirement`.
 
@@ -279,3 +352,7 @@ A specialized verification that automatically adds an "identity requirement" for
 - **Performance**: Implementations should prioritize performance, potentially using pattern interning/caching and pre-parsing of entitlements and requirements.
 - **Coverage**: Maintain >80% test coverage.
 - **Concurrency**: The entitlements checker should be thread-safe for concurrent verification calls.
+- **Parse once, verify many**: Every port exposes a pre-parsed entitlements bag (Go `ParseEntitlements` / `VerifyParsedEntitlements`, Rust `parse_entitlements` / `verify_parsed_entitlements`, Python `parse_entitlements` / `verify_parsed_entitlements`, TypeScript `parseEntitlements` / `verifyParsedEntitlements`), so a caller checking many requirements against one caller parses the bag once.
+
+## Conformance
+`conformance/contextual.json` is normative. Every port runs every row of it — matching, dominance, compaction, binding, the wildcard inventory, validation, encoding and the canonical check — and must produce the expected result. A disagreement between this document and the vectors is a bug in one of them; fix both together.

@@ -1,0 +1,688 @@
+{
+  "version": 1,
+  "match": [
+    {
+      "name": "flat-held-satisfies-contextual",
+      "held": [
+        "tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:vis%3Amembers:read",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "flat-held-satisfies-contextual-strict",
+      "held": [
+        "tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:vis%3Amembers:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "scoped-same-store",
+      "held": [
+        "vector_stores:vs_x@tags::read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:vis%3Amembers:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "scoped-other-store",
+      "held": [
+        "vector_stores:vs_y@tags::read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:vis%3Amembers:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "scoped-never-satisfies-contextless",
+      "held": [
+        "vector_stores:vs_x@tags:*:read"
+      ],
+      "requirement": "tags:vis%3Amembers:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "held-context-wildcard",
+      "held": [
+        "vector_stores:*@tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "requirement-context-wildcard-does-not-widen",
+      "held": [
+        "vector_stores:vs_x@tags:*:read"
+      ],
+      "requirement": "vector_stores:*@tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "requirement-context-wildcard-equal-nonstrict",
+      "held": [
+        "vector_stores:*@tags:*:read"
+      ],
+      "requirement": "vector_stores:*@tags:a:read",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "requirement-context-wildcard-strict",
+      "held": [
+        "vector_stores:*@tags:*:read"
+      ],
+      "requirement": "vector_stores:*@tags:a:read",
+      "strict": true,
+      "expect": false
+    },
+    {
+      "name": "ancestor-chain",
+      "held": [
+        "vector_stores:vs_x@tags:*:read"
+      ],
+      "requirement": "tenants:t1@vector_stores:vs_x@tags:a:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "chain-order-matters",
+      "held": [
+        "vector_stores:vs_x@tenants:t1@tags:*:read"
+      ],
+      "requirement": "tenants:t1@vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "held-chain-longer",
+      "held": [
+        "tenants:t1@vector_stores:vs_x@tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "context-resource-type-must-match",
+      "held": [
+        "buckets:vs_x@tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "email-context-name",
+      "held": [
+        "users:alice@example.com@docs:*:read"
+      ],
+      "requirement": "users:alice@example.com@docs:d1:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "email-context-name-other-user",
+      "held": [
+        "users:alice@example.com@docs:*:read"
+      ],
+      "requirement": "users:bob@example.com@docs:d1:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "context-verb-all",
+      "held": [
+        "vector_stores:vs_x@tags::all"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": true,
+      "expect": true
+    },
+    {
+      "name": "context-base-resource-mismatch",
+      "held": [
+        "vector_stores:vs_x@files:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "empty-held-context-name-is-wildcard",
+      "held": [
+        "vector_stores:@tags:*:read"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "strict-unbound-context-placeholder",
+      "held": [
+        "vector_stores:*@tags:*:read"
+      ],
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "strict": true,
+      "expect": false
+    },
+    {
+      "name": "nonstrict-unbound-context-placeholder",
+      "held": [
+        "vector_stores:*@tags:*:read"
+      ],
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "strict-exact-raw-placeholder",
+      "held": [
+        "vector_stores:{vs}@tags:a:read"
+      ],
+      "requirement": "vector_stores:{vs}@tags:a:read",
+      "strict": true,
+      "expect": false
+    },
+    {
+      "name": "legacy-email-resource-name",
+      "held": [
+        "users:*:read"
+      ],
+      "requirement": "users:alice@example.com:read",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "legacy-many-segments-opaque",
+      "held": [
+        "vector_stores:*:all"
+      ],
+      "requirement": "vector_stores:vs_x:tags:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "legacy-four-segments-exact",
+      "held": [
+        "a:b:c:d"
+      ],
+      "requirement": "a:b:c:d",
+      "strict": false,
+      "expect": true
+    },
+    {
+      "name": "partial-at-is-opaque",
+      "held": [
+        "tenants:*@vector_stores::all"
+      ],
+      "requirement": "tenants:t1@vector_stores:vs_x:a:read",
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "short-form-with-at-is-flat",
+      "held": [
+        "tags:read@vector_stores:vs_x"
+      ],
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "strict": false,
+      "expect": false
+    }
+  ],
+  "dominates": [
+    {
+      "name": "flat-dominates-scoped",
+      "held": "tags:*:read",
+      "requested": "vector_stores:vs_x@tags:a:read",
+      "expect": true
+    },
+    {
+      "name": "scoped-not-dominates-flat",
+      "held": "vector_stores:vs_x@tags:*:read",
+      "requested": "tags:a:read",
+      "expect": false
+    },
+    {
+      "name": "held-context-wildcard",
+      "held": "vector_stores:*@tags:*:read",
+      "requested": "vector_stores:vs_x@tags:a:read",
+      "expect": true
+    },
+    {
+      "name": "requested-context-wildcard",
+      "held": "vector_stores:vs_x@tags:*:read",
+      "requested": "vector_stores:*@tags:a:read",
+      "expect": false
+    },
+    {
+      "name": "specific-not-dominates-wildcard-name",
+      "held": "vector_stores:vs_x@tags:a:read",
+      "requested": "vector_stores:vs_x@tags:*:read",
+      "expect": false
+    },
+    {
+      "name": "ancestor",
+      "held": "vector_stores:vs_x@tags:*:read",
+      "requested": "tenants:t1@vector_stores:vs_x@tags:a:read",
+      "expect": true
+    },
+    {
+      "name": "held-chain-longer",
+      "held": "tenants:t1@vector_stores:vs_x@tags:*:read",
+      "requested": "vector_stores:vs_x@tags:a:read",
+      "expect": false
+    },
+    {
+      "name": "verb-all",
+      "held": "vector_stores:vs_x@tags::all",
+      "requested": "vector_stores:vs_x@tags:a:read",
+      "expect": true
+    },
+    {
+      "name": "requested-all",
+      "held": "vector_stores:vs_x@tags:a:read",
+      "requested": "vector_stores:vs_x@tags:a:all",
+      "expect": false
+    },
+    {
+      "name": "legacy-opaque-exact",
+      "held": "a:b:c:d",
+      "requested": "a:b:c:d",
+      "expect": true
+    },
+    {
+      "name": "legacy-opaque-not-structured",
+      "held": "vector_stores:*:all",
+      "requested": "vector_stores:vs_x:tags:a:read",
+      "expect": false
+    }
+  ],
+  "compact": [
+    {
+      "name": "flat-prunes-scoped",
+      "input": [
+        "vector_stores:vs_x@tags:a:read",
+        "tags:*:read",
+        "vector_stores:vs_x@tags::read"
+      ],
+      "expect": [
+        "tags:*:read"
+      ]
+    },
+    {
+      "name": "equivalent-forms-collapse",
+      "input": [
+        "vector_stores:vs_x@tags::read",
+        "vector_stores:vs_x@tags:*:read",
+        "vector_stores:vs_y@tags:a:read"
+      ],
+      "expect": [
+        "vector_stores:vs_x@tags::read",
+        "vector_stores:vs_y@tags:a:read"
+      ]
+    },
+    {
+      "name": "ancestor-prunes-descendant",
+      "input": [
+        "vector_stores:vs_x@tags:*:read",
+        "tenants:t1@vector_stores:vs_x@tags:a:read"
+      ],
+      "expect": [
+        "vector_stores:vs_x@tags:*:read"
+      ]
+    }
+  ],
+  "bind": [
+    {
+      "name": "context-and-name",
+      "requirement": "vector_stores:{vector_store_id}@tags:{tag}:read",
+      "binding": {
+        "vector_store_id": "vs_x",
+        "tag": "vis%3Amembers"
+      },
+      "strict": true,
+      "expect": "vector_stores:vs_x@tags:vis%3Amembers:read"
+    },
+    {
+      "name": "email-context-value",
+      "requirement": "users:{user}@docs:{doc}:read",
+      "binding": {
+        "user": "alice@example.com",
+        "doc": "d1"
+      },
+      "strict": true,
+      "expect": "users:alice@example.com@docs:d1:read"
+    },
+    {
+      "name": "no-placeholder-unchanged",
+      "requirement": "vector_stores:vs_x@tags:a:read",
+      "binding": {},
+      "strict": true,
+      "expect": "vector_stores:vs_x@tags:a:read"
+    },
+    {
+      "name": "nonstrict-context-wildcard-kept",
+      "requirement": "vector_stores:*@tags:{tag}:read",
+      "binding": {
+        "tag": "a"
+      },
+      "strict": false,
+      "expect": "vector_stores:*@tags:a:read"
+    },
+    {
+      "name": "unbound-context",
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "binding": {},
+      "strict": false,
+      "error": "unbound_placeholder"
+    },
+    {
+      "name": "context-bound-to-wildcard",
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "binding": {
+        "vector_store_id": "*"
+      },
+      "strict": false,
+      "error": "invalid_bound_value"
+    },
+    {
+      "name": "context-bound-to-empty",
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "binding": {
+        "vector_store_id": ""
+      },
+      "strict": false,
+      "error": "invalid_bound_value"
+    },
+    {
+      "name": "context-bound-with-colon",
+      "requirement": "vector_stores:{vector_store_id}@tags:a:read",
+      "binding": {
+        "vector_store_id": "a:b"
+      },
+      "strict": false,
+      "error": "invalid_bound_value"
+    },
+    {
+      "name": "strict-context-wildcard",
+      "requirement": "vector_stores:*@tags:{tag}:read",
+      "binding": {
+        "tag": "a"
+      },
+      "strict": true,
+      "error": "wildcard_requirement"
+    },
+    {
+      "name": "strict-name-wildcard-with-context",
+      "requirement": "vector_stores:{vs}@tags::read",
+      "binding": {
+        "vs": "vs_x"
+      },
+      "strict": true,
+      "error": "wildcard_requirement"
+    }
+  ],
+  "wildcard_requirements": [
+    {
+      "name": "context-aware-inventory",
+      "requirements": [
+        "vector_stores:*@tags:a:read",
+        "vector_stores:{vs}@tags:a:read",
+        "vector_stores:vs_x@tags::read",
+        "vector_stores:vs_x@tags:a:read",
+        "vector_stores:*@tags:a:read"
+      ],
+      "expect": [
+        "vector_stores:*@tags:a:read",
+        "vector_stores:vs_x@tags::read"
+      ]
+    }
+  ],
+  "validate": [
+    {
+      "name": "contextual-long",
+      "input": "vector_stores:vs_x@tags:vis%3Amembers:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "contextual-medium",
+      "input": "vector_stores:vs_x@tags::read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "context-wildcard",
+      "input": "vector_stores:*@tags:*:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "chain",
+      "input": "tenants:t1@vector_stores:vs_x@tags:a:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "email-context",
+      "input": "users:alice@example.com@docs:d1:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "encoded-literal-star",
+      "input": "vector_stores:vs_x@tags:%2A:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "four-segments-no-at",
+      "input": "a:b:c:d",
+      "entitlement": "too_many_segments",
+      "requirement": "too_many_segments"
+    },
+    {
+      "name": "partial-at",
+      "input": "tenants:t1@vector_stores:vs_x:a:read",
+      "entitlement": "too_many_segments",
+      "requirement": "too_many_segments"
+    },
+    {
+      "name": "empty-outer-resource",
+      "input": ":vs_x@tags:a:read",
+      "entitlement": "invalid_context",
+      "requirement": "invalid_context"
+    },
+    {
+      "name": "at-in-outer-resource",
+      "input": "a@b:vs_x@tags:a:read",
+      "entitlement": "invalid_context",
+      "requirement": "invalid_context"
+    },
+    {
+      "name": "empty-context-name",
+      "input": "vector_stores:@tags:a:read",
+      "entitlement": "invalid_context",
+      "requirement": "invalid_context"
+    },
+    {
+      "name": "empty-intermediate-resource",
+      "input": "tenants:t1@:vs_x@tags:a:read",
+      "entitlement": "invalid_context",
+      "requirement": "invalid_context"
+    },
+    {
+      "name": "empty-base-resource",
+      "input": "vector_stores:vs_x@:a:read",
+      "entitlement": "empty_resource",
+      "requirement": "empty_resource"
+    },
+    {
+      "name": "empty-verb",
+      "input": "vector_stores:vs_x@tags:a:",
+      "entitlement": "empty_verb",
+      "requirement": "empty_verb"
+    },
+    {
+      "name": "context-placeholder",
+      "input": "vector_stores:{vs}@tags:a:read",
+      "entitlement": "placeholder",
+      "requirement": null
+    },
+    {
+      "name": "name-placeholder-with-context",
+      "input": "vector_stores:vs_x@tags:{t}:read",
+      "entitlement": "placeholder",
+      "requirement": null
+    },
+    {
+      "name": "lowercase-hex",
+      "input": "vector_stores:vs_x@tags:vis%3amembers:read",
+      "entitlement": "non_canonical_encoding",
+      "requirement": "non_canonical_encoding"
+    },
+    {
+      "name": "over-encoded-slash",
+      "input": "vector_stores:vs_x@tags:a%2Fb:read",
+      "entitlement": "non_canonical_encoding",
+      "requirement": "non_canonical_encoding"
+    },
+    {
+      "name": "over-encoded-context-name",
+      "input": "vector_stores:vs%5Fx@tags:a:read",
+      "entitlement": "non_canonical_encoding",
+      "requirement": "non_canonical_encoding"
+    },
+    {
+      "name": "flat-lowercase-hex-unchanged",
+      "input": "tags:vis%3amembers:read",
+      "entitlement": null,
+      "requirement": null
+    },
+    {
+      "name": "flat-short-form-with-at-unchanged",
+      "input": "tags:read@vector_stores:vs_x",
+      "entitlement": null,
+      "requirement": null
+    }
+  ],
+  "encode": [
+    {
+      "input": "vis:members",
+      "expect": "vis%3Amembers"
+    },
+    {
+      "input": "vis:role:42",
+      "expect": "vis%3Arole%3A42"
+    },
+    {
+      "input": "vis/x",
+      "expect": "vis/x"
+    },
+    {
+      "input": "alice@example.com",
+      "expect": "alice@example.com"
+    },
+    {
+      "input": "*",
+      "expect": "%2A"
+    },
+    {
+      "input": "a*b",
+      "expect": "a*b"
+    },
+    {
+      "input": "100%",
+      "expect": "100%25"
+    },
+    {
+      "input": "{id}",
+      "expect": "%7Bid%7D"
+    },
+    {
+      "input": "a b",
+      "expect": "a%20b"
+    },
+    {
+      "input": "café",
+      "expect": "caf%C3%A9"
+    },
+    {
+      "input": "",
+      "expect": ""
+    },
+    {
+      "input": "/api/v1/files",
+      "expect": "/api/v1/files"
+    },
+    {
+      "input": "\t",
+      "expect": "%09"
+    },
+    {
+      "input": "",
+      "expect": "%7F"
+    }
+  ],
+  "canonical": [
+    {
+      "input": "vis%3Amembers",
+      "expect": true
+    },
+    {
+      "input": "vis%3amembers",
+      "expect": false
+    },
+    {
+      "input": "vis:members",
+      "expect": false
+    },
+    {
+      "input": "a%2Fb",
+      "expect": false
+    },
+    {
+      "input": "%2A",
+      "expect": true
+    },
+    {
+      "input": "a%2A",
+      "expect": false
+    },
+    {
+      "input": "*",
+      "expect": false
+    },
+    {
+      "input": "100%",
+      "expect": false
+    },
+    {
+      "input": "%G1",
+      "expect": false
+    },
+    {
+      "input": "caf%C3%A9",
+      "expect": true
+    },
+    {
+      "input": "/api/v1/files",
+      "expect": true
+    },
+    {
+      "input": "",
+      "expect": true
+    },
+    {
+      "input": "%FF",
+      "expect": true
+    }
+  ]
+}
