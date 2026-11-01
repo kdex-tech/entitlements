@@ -427,6 +427,24 @@
       },
       "strict": true,
       "error": "wildcard_requirement"
+    },
+    {
+      "name": "name-bound-to-placeholder-shape",
+      "requirement": "docs:{id}:read",
+      "binding": {
+        "id": "{x}"
+      },
+      "strict": false,
+      "error": "invalid_bound_value"
+    },
+    {
+      "name": "context-bound-to-placeholder-shape",
+      "requirement": "vector_stores:{vs}@tags:a:read",
+      "binding": {
+        "vs": "{x}"
+      },
+      "strict": false,
+      "error": "invalid_bound_value"
     }
   ],
   "wildcard_requirements": [
@@ -615,10 +633,6 @@
       "expect": "caf%C3%A9"
     },
     {
-      "input": "",
-      "expect": ""
-    },
-    {
       "input": "/api/v1/files",
       "expect": "/api/v1/files"
     },
@@ -629,6 +643,10 @@
     {
       "input": "",
       "expect": "%7F"
+    },
+    {
+      "input": "",
+      "error": true
     }
   ],
   "canonical": [
@@ -678,11 +696,83 @@
     },
     {
       "input": "",
-      "expect": true
+      "expect": false
     },
     {
       "input": "%FF",
+      "expect": false
+    },
+    {
+      "input": "%C3",
+      "expect": false
+    }
+  ],
+  "verify_resource": [
+    {
+      "name": "plain-identity",
+      "resource": "docs",
+      "resource_name": "d1",
+      "verb": "read",
+      "held": [
+        "docs:d1:read"
+      ],
+      "strict": true,
       "expect": true
+    },
+    {
+      "name": "name-injects-context",
+      "resource": "files",
+      "resource_name": "a@secrets:prod",
+      "verb": "read",
+      "held": [
+        "secrets::read"
+      ],
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "name-injects-context-strict",
+      "resource": "docs",
+      "resource_name": "x@tags:foo",
+      "verb": "read",
+      "held": [
+        "tags:foo:read"
+      ],
+      "strict": true,
+      "expect": false
+    },
+    {
+      "name": "verb-injects-context",
+      "resource": "docs",
+      "resource_name": "x@tags",
+      "verb": "foo:read",
+      "held": [
+        "tags:foo:read"
+      ],
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "colon-in-name",
+      "resource": "x",
+      "resource_name": "a:b",
+      "verb": "read",
+      "held": [
+        "x:a:b:read"
+      ],
+      "strict": false,
+      "expect": false
+    },
+    {
+      "name": "colon-in-resource",
+      "resource": "a:b",
+      "resource_name": "c",
+      "verb": "read",
+      "held": [
+        "a:b:c:read"
+      ],
+      "strict": false,
+      "expect": false
     }
   ]
 }

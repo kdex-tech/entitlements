@@ -1177,8 +1177,8 @@ describe("validateEntitlement", () => {
     expect(err.entitlement).toBe(s);
   });
 
-  it("points a too-many-segments failure at URL-encoding", () => {
-    expect(() => validateEntitlement("pages:a:b:read")).toThrow(/URL-encode/);
+  it("points a too-many-segments failure at percent-encoding", () => {
+    expect(() => validateEntitlement("pages:a:b:read")).toThrow(/percent-encode/);
     expect(() => validateEntitlement("pages:a:b:read")).toThrow('"pages:a:b:read"');
   });
 });

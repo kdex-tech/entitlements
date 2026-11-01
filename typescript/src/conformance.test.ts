@@ -6,6 +6,7 @@ import {
   EntitlementsChecker,
   InvalidBoundValueError,
   InvalidEntitlementError,
+  InvalidResourceNameError,
   UnboundPlaceholderError,
   WildcardRequirementError,
   compact,
@@ -30,8 +31,17 @@ interface Vectors {
   }[];
   wildcard_requirements: { name: string; requirements: string[]; expect: string[] }[];
   validate: { name: string; input: string; entitlement: string | null; requirement: string | null }[];
-  encode: { input: string; expect: string }[];
+  encode: { input: string; expect?: string; error?: boolean }[];
   canonical: { input: string; expect: boolean }[];
+  verify_resource: {
+    name: string;
+    resource: string;
+    resource_name: string;
+    verb: string;
+    held: string[];
+    strict: boolean;
+    expect: boolean;
+  }[];
 }
 
 const vectors = JSON.parse(
@@ -109,7 +119,34 @@ describe("conformance: validate", () => {
 
 describe("conformance: encode", () => {
   it.each(vectors.encode)("$input", (row) => {
-    expect(encodeResourceName(row.input)).toBe(row.expect);
+    if (row.error) {
+      expect(() => encodeResourceName(row.input)).toThrow(InvalidResourceNameError);
+    } else {
+      expect(encodeResourceName(row.input)).toBe(row.expect);
+    }
+  });
+
+  it("refuses a lone surrogate instead of colliding with U+FFFD", () => {
+    expect(() => encodeResourceName("\uD800")).toThrow(InvalidResourceNameError);
+    expect(isCanonicalResourceName("\uD800")).toBe(false);
+  });
+});
+
+describe("conformance: verify_resource", () => {
+  it.each(vectors.verify_resource)("$name", (row) => {
+    let got: boolean;
+    try {
+      got = checker(row.strict).verifyResourceEntitlements(
+        row.resource,
+        row.resource_name,
+        { bearer: row.held },
+        [],
+        row.verb,
+      );
+    } catch {
+      got = false;
+    }
+    expect(got).toBe(row.expect);
   });
 });
 

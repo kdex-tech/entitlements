@@ -524,7 +524,7 @@ def test_validate_entitlement_reason_codes_are_stable():
 def test_validate_entitlement_too_many_segments_points_at_encoding():
     with pytest.raises(InvalidEntitlementError) as ei:
         validate_entitlement("pages:a:b:read")
-    assert "URL-encode" in str(ei.value)
+    assert "percent-encode" in str(ei.value)
     assert "'pages:a:b:read'" in str(ei.value)
 
 

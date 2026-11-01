@@ -10,6 +10,8 @@ from entitlements import (
     EntitlementsChecker,
     InvalidBoundValueError,
     InvalidEntitlementError,
+    InvalidResourceNameError,
+    Pattern,
     UnboundPlaceholderError,
     WildcardRequirementError,
     compact,
@@ -97,7 +99,42 @@ def test_validate(row):
 
 @rows("encode", key="input")
 def test_encode(row):
-    assert encode_resource_name(row["input"]) == row["expect"]
+    if row.get("error"):
+        with pytest.raises(InvalidResourceNameError):
+            encode_resource_name(row["input"])
+    else:
+        assert encode_resource_name(row["input"]) == row["expect"]
+
+
+@rows("verify_resource")
+def test_verify_resource(row):
+    got = checker(row["strict"]).verify_resource(
+        {"bearer": row["held"]}, row["resource"], row["resource_name"], row["verb"]
+    )
+    assert got is row["expect"]
+
+
+def test_ill_formed_names_have_no_encoding():
+    # A lone surrogate has no UTF-8 encoding: refuse it rather than raise an
+    # unrelated UnicodeEncodeError (encoder) or crash (canonical check).
+    with pytest.raises(InvalidResourceNameError):
+        encode_resource_name("\ud800")
+    assert is_canonical_resource_name("\ud800") is False
+
+
+def test_public_predicates_see_contexts():
+    p = Pattern.parse("vector_stores:{vs}@tags:a:read")
+    assert p.has_placeholder
+    assert p.placeholder is None  # still the resourceName only
+    w = Pattern.parse("vector_stores:*@tags:a:read")
+    assert w.has_wildcard_name
+    assert not w.is_wildcard_name  # still the resourceName only
+
+
+def test_verify_resource_does_not_mutate_requirements():
+    reqs = [{"bearer": ["x"]}]
+    checker(False).verify_resource({"bearer": ["x", "pages:a:read"]}, "pages", "a", "read", reqs)
+    assert reqs == [{"bearer": ["x"]}]
 
 
 @rows("canonical", key="input")

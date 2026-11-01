@@ -1,36 +1,49 @@
 package entitlements
 
-import "strings"
+import (
+	"errors"
+	"strings"
+	"unicode/utf8"
+)
 
 const upperHex = "0123456789ABCDEF"
+
+// ErrInvalidResourceName is returned by EncodeResourceName for a name that has
+// no canonical encoding: the empty name, which would encode to the wildcard
+// spelling, and a string that is not well-formed UTF-8, which would let two
+// distinct names share one encoding and so one grant.
+var ErrInvalidResourceName = errors.New("entitlements: resource name must be non-empty, well-formed UTF-8")
 
 // EncodeResourceName returns the canonical encoding of a resourceName or
 // context name (SPEC.md, Encoding): each must-encode byte of the name's UTF-8
 // form becomes %XX with upper-case hex, and every other byte, including '/',
 // '@' and '*', stays raw. A name that is exactly "*" encodes as "%2A", so a
-// literal can never become a wildcard.
+// literal can never become a wildcard. The empty name and a string that is not
+// well-formed UTF-8 have no encoding: they return ErrInvalidResourceName.
 //
 // The library never decodes a name: matching compares bytes, so every writer
 // of a grant or requirement must produce this form.
-func EncodeResourceName(name string) string {
-	if name == "*" {
-		return "%2A"
+func EncodeResourceName(name string) (string, error) {
+	if name == "" || !utf8.ValidString(name) {
+		return "", ErrInvalidResourceName
 	}
-	return encodeBytes([]byte(name))
+	if name == "*" {
+		return "%2A", nil
+	}
+	return encodeBytes([]byte(name)), nil
 }
 
 // IsCanonicalResourceName reports whether s is exactly what EncodeResourceName
-// produces for some name: it percent-decodes cleanly and re-encodes to itself.
-// A wildcard ("*") is not a name, so it is not canonical; "%2A" is.
+// produces for some name: it percent-decodes cleanly to a non-empty,
+// well-formed UTF-8 name and re-encodes to itself. A wildcard ("*" or "") is
+// not a name, so it is not canonical; "%2A" is.
 func IsCanonicalResourceName(s string) bool {
 	decoded, ok := percentDecode(s)
 	if !ok {
 		return false
 	}
-	if string(decoded) == "*" {
-		return s == "%2A"
-	}
-	return encodeBytes(decoded) == s
+	enc, err := EncodeResourceName(string(decoded))
+	return err == nil && enc == s
 }
 
 func encodeBytes(b []byte) string {

@@ -74,14 +74,14 @@ Taking the earliest match at each step is enough to decide whether `held` embeds
 - **Requirement-side context wildcards never widen.** A requirement context name `*` matches only a held `*` (by equality, or by a held wildcard). This is unlike the deprecated requirement-side resourceName wildcard; nothing existing depends on it, so the new syntax starts fail-closed.
 - **Strict mode:** a requirement whose resourceName **or any context name** is a wildcard (`*` or empty) or an unbound placeholder matches nothing.
 - The exact-raw fast path stays, but the strict backstop runs first, as it does today.
-- `VerifyResource*` identity requirements carry no context (unchanged).
+- `VerifyResource*` identity requirements carry no context. A `:` in the resource, resourceName or verb is rejected, so a name like `a@secrets:prod` can't turn the identity into a contextual check on another resource type (quad fix).
 
 ## Placeholders and binding
 
 - Any context name may be a placeholder: `vector_stores:{vector_store_id}@tags:{tag}:read`.
 - `bindRequirements` binds every placeholder in a pattern (context names and resourceName), with the existing errors:
   - an unbound placeholder → unbound-placeholder error;
-  - a value of `""`, `*`, or containing `:` → invalid-bound-value error.
+  - a value of `""`, `*`, containing `:`, or shaped like a `{placeholder}` → invalid-bound-value error.
 - A bound value containing `@` is legal. Ports that re-emit strings (Rust, Python) re-parse it correctly because of the last-`@` rule.
 - Under strict mode, binding rejects a requirement with a wildcard resourceName or any wildcard context name that isn't a placeholder (wildcard-requirement error). The check runs before binding, so the reported error doesn't depend on order.
 - `wildcardRequirements` reports a requirement if its resourceName or any of its context names is a wildcard and not a placeholder.
@@ -113,7 +113,8 @@ Flat and opaque strings get no new rejections.
 
 - `encodeResourceName(name)` takes the name's UTF-8 bytes and writes each must-encode byte as `%XX` with **upper-case** hex. Every other byte stays raw, including `/`, `@` and `*`.
 - A name that is exactly `*` encodes as `%2A`, so a literal can't become a wildcard.
-- `isCanonicalResourceName(s)` is true iff `s` percent-decodes cleanly (every `%` is followed by two hex digits) and `encodeResourceName(decoded) == s`. So `*` is not canonical (wildcards aren't names), `%2A` is, `%3a` isn't, and the over-encoded `%2F` isn't.
+- The empty name and ill-formed Unicode have no encoding; the encoder rejects them (quad fix: `""` would otherwise mint the medium-form wildcard).
+- `isCanonicalResourceName(s)` is true iff `s` percent-decodes cleanly to a non-empty, well-formed UTF-8 name and `encodeResourceName(decoded) == s`. So `*` and `""` are not canonical (wildcards aren't names), `%2A` is, `%3a` isn't, `%FF` isn't, and the over-encoded `%2F` isn't.
 - Matching stays a byte comparison: no decoding and no case folding.
 - `url.PathEscape` is removed from the SPEC's advice, because it doesn't escape `:`.
 

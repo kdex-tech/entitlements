@@ -82,7 +82,7 @@ func bindValue(b Binding, key, raw string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%w: %q in requirement %q", ErrUnboundPlaceholder, key, raw)
 	}
-	if isWildcardName(v) || strings.Contains(v, ":") {
+	if isWildcardName(v) || strings.Contains(v, ":") || placeholderKey(v) != "" {
 		return "", fmt.Errorf("%w: %q bound to %q in requirement %q", ErrInvalidBoundValue, key, v, raw)
 	}
 	return v, nil

@@ -92,7 +92,7 @@ func TestValidateEntitlement_ReasonCodesAreStable(t *testing.T) {
 func TestValidateEntitlement_TooManySegmentsPointsAtEncoding(t *testing.T) {
 	err := entitlements.ValidateEntitlement("pages:a:b:read")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "URL-encode")
+	assert.Contains(t, err.Error(), "percent-encode")
 	assert.Contains(t, err.Error(), `"pages:a:b:read"`)
 }
 

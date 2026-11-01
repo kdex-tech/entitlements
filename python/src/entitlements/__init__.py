@@ -40,6 +40,13 @@ class InvalidBoundValueError(BindError):
 
 
 
+class InvalidResourceNameError(ValueError):
+    """Raised by `encode_resource_name` for a name with no canonical encoding:
+    the empty name, which would encode to the wildcard spelling, and a string
+    that is not well-formed Unicode (a lone surrogate), which has no UTF-8
+    form."""
+
+
 class InvalidEntitlementReason(str, enum.Enum):
     """A stable, cross-port code naming why `validate_entitlement` rejected a
     string. The values are a contract (SPEC.md, Validation) — callers may put
@@ -72,7 +79,8 @@ _INVALID_ENTITLEMENT_DETAIL = {
     InvalidEntitlementReason.INVALID_CHARACTER:
         "must not contain whitespace or control characters",
     InvalidEntitlementReason.TOO_MANY_SEGMENTS:
-        "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName",
+        "more than 3 ':'-separated segments outside the contextual form; "
+        "percent-encode any ':' inside a name (see encode_resource_name)",
     InvalidEntitlementReason.INVALID_CONTEXT:
         "context must be <resource>:<name>@ with a non-empty resource and name; "
         "use * for any name",
@@ -148,14 +156,17 @@ def _context_covers(held: Tuple[PatternContext, ...], req: Tuple[PatternContext,
     held side only."""
     j = 0
     for h in held:
-        while j < len(req) and not (
-            h.resource == req[j].resource and (_is_wildcard(h.name) or h.name == req[j].name)
-        ):
+        while j < len(req) and not _pair_covers(h, req[j]):
             j += 1
         if j == len(req):
             return False
         j += 1
     return True
+
+
+def _pair_covers(h: PatternContext, r: PatternContext) -> bool:
+    """A wildcard context name counts on the held side only."""
+    return h.resource == r.resource and (_is_wildcard(h.name) or h.name == r.name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,24 +201,27 @@ class Pattern:
         """The binding key when this pattern's resourceName has the form
         "{key}", else None. "{}" is a literal, not a placeholder. Meaningful
         only on the requirement side; held-side placeholders are literal text.
-        Context-name placeholders are not reported here.
+        Context-name placeholders are not reported here; use
+        `has_placeholder` to ask whether the pattern has any placeholder.
         """
         return _placeholder_key(self.name)
 
     @property
     def is_wildcard_name(self) -> bool:
         """Whether this pattern's resourceName is a wildcard. Note `parse` maps
-        the short form (<resource>:<verb>) to name="*"."""
+        the short form (<resource>:<verb>) to name="*". Context names are not
+        considered; `has_wildcard_name` is the check strict mode uses."""
         return self.opaque is None and _is_wildcard(self.name)
 
     @property
-    def _has_wildcard_name(self) -> bool:
+    def has_wildcard_name(self) -> bool:
         """Whether the resourceName or any context name is a wildcard: the
         requirement spellings strict mode rejects."""
         return self.is_wildcard_name or any(_is_wildcard(c.name) for c in self.contexts)
 
     @property
-    def _has_any_placeholder(self) -> bool:
+    def has_placeholder(self) -> bool:
+        """Whether the resourceName or any context name is a {placeholder}."""
         return self.placeholder is not None or any(
             _placeholder_key(c.name) is not None for c in self.contexts
         )
@@ -338,21 +352,32 @@ def encode_resource_name(name: str) -> str:
     (SPEC.md, Encoding): each must-encode byte of the name's UTF-8 form becomes
     %XX with upper-case hex, and every other byte, including '/', '@' and '*',
     stays raw. A name that is exactly "*" encodes as "%2A", so a literal can
-    never become a wildcard.
+    never become a wildcard. Raises InvalidResourceNameError for the empty
+    name and for a string that is not well-formed Unicode.
 
     The library never decodes a name: matching compares bytes, so every writer
     of a grant or requirement must produce this form.
     """
+    if name == "":
+        raise InvalidResourceNameError("resource name must be non-empty")
     if name == "*":
         return "%2A"
-    return _encode_bytes(name.encode("utf-8"))
+    try:
+        data = name.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise InvalidResourceNameError(f"resource name {name!r} is not well-formed Unicode") from e
+    return _encode_bytes(data)
 
 
 def is_canonical_resource_name(s: str) -> bool:
     """Whether `s` is exactly what `encode_resource_name` produces for some
-    name: it percent-decodes cleanly and re-encodes to itself. A wildcard
-    ("*") is not a name, so it is not canonical; "%2A" is."""
-    raw = s.encode("utf-8")
+    name: it percent-decodes cleanly to a non-empty, well-formed UTF-8 name and
+    re-encodes to itself. A wildcard ("*" or "") is not a name, so it is not
+    canonical; "%2A" is."""
+    try:
+        raw = s.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
     decoded = bytearray()
     i = 0
     while i < len(raw):
@@ -365,19 +390,23 @@ def is_canonical_resource_name(s: str) -> bool:
             return False
         decoded.append(int(pair, 16))
         i += 3
-    if bytes(decoded) == b"*":
-        return s == "%2A"
-    return _encode_bytes(bytes(decoded)) == s
+    try:
+        return encode_resource_name(bytes(decoded).decode("utf-8")) == s
+    except (UnicodeDecodeError, InvalidResourceNameError):
+        return False
 
 
 def validate_entitlement(s: str) -> None:
     """Raises InvalidEntitlementError unless `s` is a well-formed HELD
-    entitlement: an opaque scope (no ':'), <resource>:<verb>, or
-    <resource>:<resourceName>:<verb>. Reports the first failed check, in this
-    order: empty; a control (Cc) or White_Space character, or an unpaired
-    surrogate; more than 3 segments; an empty resource; an empty verb; a
-    {placeholder} resourceName. An empty resourceName stays legal
-    ("apitokens::mint"), as do wildcards and the verb "all".
+    entitlement: an opaque scope (no ':'), <resource>:<verb>,
+    <resource>:<resourceName>:<verb>, or the contextual form. Reports the first
+    failed check, in this order: empty; a control (Cc) or White_Space
+    character, or an unpaired surrogate; more than 3 segments and not
+    contextual; an invalid context; an empty resource; an empty verb; a
+    {placeholder} resourceName or context name; a non-canonical name in a
+    contextual form. An empty resourceName stays legal ("apitokens::mint"), as
+    do wildcards and the verb "all". Strings of at most 3 segments get no new
+    rejections in 0.7.0.
 
     `Pattern.parse` is deliberately lenient: a malformed string becomes an
     opaque scope or a pattern that never matches. This is the strict
@@ -394,7 +423,8 @@ def validate_entitlement(s: str) -> None:
 def validate_requirement(s: str) -> None:
     """validate_entitlement for a REQUIREMENT string: the same checks, in the
     same order, with the same reason codes, except that a {placeholder}
-    resourceName is legal -- on the requirement side it is the hole
+    resourceName or context name is legal -- on the requirement side it is the
+    hole
     bind_requirements fills. Use it to check a requirement declared in
     configuration before relying on it."""
     _validate(s, allow_placeholder=True)
@@ -537,7 +567,7 @@ class EntitlementsChecker:
             for req_set in requirements:
                 for entries in req_set.values():
                     for s in entries:
-                        if Pattern.parse(s)._has_wildcard_name:
+                        if Pattern.parse(s).has_wildcard_name:
                             raise WildcardRequirementError(
                                 f"wildcard resourceName is not allowed in requirement {s!r}"
                             )
@@ -549,7 +579,7 @@ class EntitlementsChecker:
                 new_entries: List[str] = []
                 for s in entries:
                     p = Pattern.parse(s)
-                    if not p._has_any_placeholder:
+                    if not p.has_placeholder:
                         new_entries.append(s)
                         continue
                     bound = dataclasses.replace(
@@ -585,7 +615,7 @@ class EntitlementsChecker:
         # Rejecting the colon here is what keeps all four ports identical. A
         # bound "@" is fine: the last-"@" rule re-parses it. Fail like an
         # unbound placeholder in every case.
-        if v in ("", "*") or ":" in v:
+        if v in ("", "*") or ":" in v or _placeholder_key(v) is not None:
             raise InvalidBoundValueError(
                 f"bound value must not be empty, a wildcard, or "
                 f"contain ':': {key!r} bound to {v!r} in "
@@ -612,7 +642,7 @@ class EntitlementsChecker:
         for req_set in requirements:
             for entries in req_set.values():
                 for s in entries:
-                    if Pattern.parse(s)._has_wildcard_name and s not in out:
+                    if Pattern.parse(s).has_wildcard_name and s not in out:
                         out.append(s)
         return out
 
@@ -665,7 +695,7 @@ class EntitlementsChecker:
                 # placeholder was never resolved. Both are unsatisfiable rather
                 # than silently admitted — a held wildcard would match either.
                 if self._strict_requirements and (
-                    req_p._has_any_placeholder or req_p._has_wildcard_name
+                    req_p.has_placeholder or req_p.has_wildcard_name
                 ):
                     return False
                 satisfied = (
@@ -692,6 +722,15 @@ class EntitlementsChecker:
         verb: str,
         additional_requirements: Optional[Requirements] = None
     ) -> bool:
+        # The identity is assembled as "<resource>:<name>:<verb>", so a ':' in
+        # any part would re-split it into another shape: before 0.7.0 an opaque
+        # string that matched nothing, and since then possibly a contextual
+        # pattern on a different resource type ("files" + "a@secrets:prod"
+        # reads as secrets:prod in context files:a). Such a part, or an empty
+        # resource or name, is denied, as Go and TypeScript reject it with an
+        # error.
+        if not resource or not name or any(":" in part for part in (resource, name, verb)):
+            return False
         identity_req = f"{resource}:{name}:{verb}"
 
         if not additional_requirements:
@@ -699,7 +738,9 @@ class EntitlementsChecker:
 
         combined: Requirements = []
         for req_set in additional_requirements:
-            new_set = dict(req_set)
+            # Copy each list too: appending to the caller's list would grow
+            # their requirements on every call.
+            new_set = {scheme: list(entries) for scheme, entries in req_set.items()}
             new_set.setdefault(self.default_scheme, []).append(identity_req)
             combined.append(new_set)
 

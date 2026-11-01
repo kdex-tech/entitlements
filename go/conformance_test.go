@@ -53,11 +53,21 @@ type conformance struct {
 	Encode []struct {
 		Input  string `json:"input"`
 		Expect string `json:"expect"`
+		Error  bool   `json:"error"`
 	} `json:"encode"`
 	Canonical []struct {
 		Input  string `json:"input"`
 		Expect bool   `json:"expect"`
 	} `json:"canonical"`
+	VerifyResource []struct {
+		Name         string   `json:"name"`
+		Resource     string   `json:"resource"`
+		ResourceName string   `json:"resource_name"`
+		Verb         string   `json:"verb"`
+		Held         []string `json:"held"`
+		Strict       bool     `json:"strict"`
+		Expect       bool     `json:"expect"`
+	} `json:"verify_resource"`
 }
 
 func loadConformance(t *testing.T) conformance {
@@ -102,7 +112,13 @@ func TestConformance_Compact(t *testing.T) {
 func TestConformance_Encode(t *testing.T) {
 	for _, row := range loadConformance(t).Encode {
 		t.Run(row.Input, func(t *testing.T) {
-			assert.Equal(t, row.Expect, EncodeResourceName(row.Input))
+			got, err := EncodeResourceName(row.Input)
+			if row.Error {
+				assert.ErrorIs(t, err, ErrInvalidResourceName)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, row.Expect, got)
 		})
 	}
 }
@@ -170,4 +186,22 @@ func TestConformance_Validate(t *testing.T) {
 			assert.Equal(t, row.Requirement, reason(ValidateRequirement(row.Input)), "requirement")
 		})
 	}
+}
+
+func TestConformance_VerifyResource(t *testing.T) {
+	for _, row := range loadConformance(t).VerifyResource {
+		t.Run(row.Name, func(t *testing.T) {
+			ec := NewEntitlementsChecker(nil, "bearer", false).WithStrictRequirements(row.Strict)
+			got, err := ec.VerifyResourceEntitlements(row.Resource, row.ResourceName,
+				Entitlements{"bearer": row.Held}, nil, row.Verb)
+			assert.Equal(t, row.Expect, got && err == nil)
+		})
+	}
+}
+
+// EncodeResourceName refuses a name with no UTF-8 encoding: two distinct
+// ill-formed names must never share one canonical name (and so one grant).
+func TestEncodeResourceName_RejectsInvalidUTF8(t *testing.T) {
+	_, err := EncodeResourceName("a\xffb")
+	assert.ErrorIs(t, err, ErrInvalidResourceName)
 }

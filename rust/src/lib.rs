@@ -102,7 +102,7 @@ impl InvalidEntitlementReason {
             Self::Empty => "must not be empty",
             Self::InvalidCharacter => "must not contain whitespace or control characters",
             Self::TooManySegments => {
-                "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName"
+                "more than 3 ':'-separated segments outside the contextual form; percent-encode any ':' inside a name (see encode_resource_name)"
             }
             Self::InvalidContext => {
                 "context must be <resource>:<name>@ with a non-empty resource and name; use * for any name"
@@ -166,11 +166,14 @@ pub enum Pattern {
 
 impl Pattern {
     /// Reports whether `s` is a well-formed HELD entitlement: an opaque scope
-    /// (no ':'), <resource>:<verb>, or <resource>:<resourceName>:<verb>.
-    /// Returns the first failed check, in this order: empty; a control (Cc) or
-    /// White_Space character; more than 3 segments; an empty resource; an
-    /// empty verb; a {placeholder} resourceName. An empty resourceName stays
-    /// legal ("apitokens::mint"), as do wildcards and the verb "all".
+    /// (no ':'), <resource>:<verb>, <resource>:<resourceName>:<verb>, or the
+    /// contextual form. Returns the first failed check, in this order: empty;
+    /// a control (Cc) or White_Space character; more than 3 segments and not
+    /// contextual; an invalid context; an empty resource; an empty verb; a
+    /// {placeholder} resourceName or context name; a non-canonical name in a
+    /// contextual form. An empty resourceName stays legal ("apitokens::mint"),
+    /// as do wildcards and the verb "all". Strings of at most 3 segments get no
+    /// new rejections in 0.7.0.
     ///
     /// `parse` is deliberately lenient: a malformed string becomes an opaque
     /// scope or a pattern that never matches. This is the strict counterpart
@@ -187,8 +190,8 @@ impl Pattern {
 
     /// `validate_entitlement` for a REQUIREMENT string: the same checks, in
     /// the same order, with the same reason codes, except that a
-    /// {placeholder} resourceName is legal -- on the requirement side it is
-    /// the hole `bind_requirements` fills. Use it to check a requirement
+    /// {placeholder} resourceName or context name is legal -- on the
+    /// requirement side it is the hole `bind_requirements` fills. Use it to check a requirement
     /// declared in configuration before relying on it.
     pub fn validate_requirement(s: &str) -> Result<(), InvalidEntitlementError> {
         Self::validate(s, true)
@@ -271,7 +274,8 @@ impl Pattern {
     /// Returns the binding key when this pattern's resourceName has the form
     /// "{key}", else None. "{}" is a literal resourceName, not a placeholder.
     /// Meaningful only on the requirement side; held-side placeholders are
-    /// literal text. Context-name placeholders are not reported here.
+    /// literal text. Context-name placeholders are not reported here; use
+    /// `has_placeholder` to ask whether the pattern has any placeholder.
     pub fn placeholder(&self) -> Option<&str> {
         match self {
             Self::Structured { name, .. } => placeholder_key(name),
@@ -280,7 +284,8 @@ impl Pattern {
     }
 
     /// Reports whether this pattern's resourceName is a wildcard. Note `parse`
-    /// maps the short form (<resource>:<verb>) to `name: "*"`.
+    /// maps the short form (<resource>:<verb>) to `name: "*"`. Context names
+    /// are not considered; `has_wildcard_name` is the check strict mode uses.
     pub fn is_wildcard_name(&self) -> bool {
         matches!(self, Self::Structured { name, .. } if is_wildcard(name))
     }
@@ -296,12 +301,12 @@ impl Pattern {
     /// Whether the resourceName or any context name is a wildcard: the
     /// requirement spellings strict mode rejects. A {placeholder} is never a
     /// wildcard.
-    fn has_wildcard_name(&self) -> bool {
+    pub fn has_wildcard_name(&self) -> bool {
         self.is_wildcard_name() || self.contexts().iter().any(|c| is_wildcard(&c.name))
     }
 
     /// Whether the resourceName or any context name is a {placeholder}.
-    fn has_any_placeholder(&self) -> bool {
+    pub fn has_placeholder(&self) -> bool {
         self.placeholder().is_some() || self.contexts().iter().any(|c| placeholder_key(&c.name).is_some())
     }
 
@@ -591,24 +596,41 @@ fn encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Returned by `encode_resource_name` for a name with no canonical encoding:
+/// the empty name, which would encode to the wildcard spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidResourceNameError;
+
+impl std::fmt::Display for InvalidResourceNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "resource name must be non-empty, well-formed UTF-8")
+    }
+}
+
+impl std::error::Error for InvalidResourceNameError {}
+
 /// Returns the canonical encoding of a resourceName or context name
 /// (SPEC.md, Encoding): each must-encode byte of the name's UTF-8 form
 /// becomes %XX with upper-case hex, and every other byte, including '/', '@'
 /// and '*', stays raw. A name that is exactly "*" encodes as "%2A", so a
-/// literal can never become a wildcard.
+/// literal can never become a wildcard. The empty name has no encoding.
 ///
 /// The library never decodes a name: matching compares bytes, so every writer
 /// of a grant or requirement must produce this form.
-pub fn encode_resource_name(name: &str) -> String {
-    if name == "*" {
-        return "%2A".to_string();
+pub fn encode_resource_name(name: &str) -> Result<String, InvalidResourceNameError> {
+    if name.is_empty() {
+        return Err(InvalidResourceNameError);
     }
-    encode_bytes(name.as_bytes())
+    if name == "*" {
+        return Ok("%2A".to_string());
+    }
+    Ok(encode_bytes(name.as_bytes()))
 }
 
 /// Reports whether `s` is exactly what `encode_resource_name` produces for
-/// some name: it percent-decodes cleanly and re-encodes to itself. A
-/// wildcard ("*") is not a name, so it is not canonical; "%2A" is.
+/// some name: it percent-decodes cleanly to a non-empty, well-formed UTF-8
+/// name and re-encodes to itself. A wildcard ("*" or "") is not a name, so it
+/// is not canonical; "%2A" is.
 pub fn is_canonical_resource_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -626,10 +648,10 @@ pub fn is_canonical_resource_name(s: &str) -> bool {
         }
         i += 3;
     }
-    if decoded == b"*" {
-        return s == "%2A";
+    match String::from_utf8(decoded) {
+        Ok(name) => encode_resource_name(&name).is_ok_and(|enc| enc == s),
+        Err(_) => false,
     }
-    encode_bytes(&decoded) == s
 }
 
 /// A caller's entitlements, parsed once for reuse across many verifications
@@ -731,7 +753,7 @@ impl EntitlementsChecker {
                 let mut new_list = Vec::with_capacity(list.len());
                 for s in list {
                     let p = Pattern::parse(s);
-                    if !p.has_any_placeholder() {
+                    if !p.has_placeholder() {
                         new_list.push(s.clone());
                         continue;
                     }
@@ -754,7 +776,7 @@ impl EntitlementsChecker {
                                 let v = b
                                     .get(key)
                                     .ok_or_else(|| BindError::UnboundPlaceholder(s.clone()))?;
-                                if v.is_empty() || v == "*" || v.contains(':') {
+                                if v.is_empty() || v == "*" || v.contains(':') || placeholder_key(v).is_some() {
                                     return Err(BindError::InvalidBoundValue(s.clone()));
                                 }
                                 Ok(v.clone())
@@ -882,7 +904,7 @@ impl EntitlementsChecker {
                 // wildcard requirement is an illegal spelling and an unbound
                 // placeholder was never resolved. Both are unsatisfiable rather
                 // than silently admitted — a held wildcard would match either.
-                if self.strict_requirements && (req_p.has_any_placeholder() || req_p.has_wildcard_name()) {
+                if self.strict_requirements && (req_p.has_placeholder() || req_p.has_wildcard_name()) {
                     return false;
                 }
 
@@ -909,6 +931,16 @@ impl EntitlementsChecker {
         verb: &str,
         additional_requirements: &Requirements,
     ) -> bool {
+        // The identity is assembled as "<resource>:<name>:<verb>", so a ':'
+        // in any part would re-split it into another shape: before 0.7.0 an
+        // opaque string that matched nothing, and since then possibly a
+        // contextual pattern on a different resource type ("files" +
+        // "a@secrets:prod" reads as secrets:prod in context files:a). Such a
+        // part, or an empty resource or name, is denied, as Go and TypeScript
+        // reject it with an error.
+        if resource.is_empty() || name.is_empty() || [resource, name, verb].iter().any(|p| p.contains(':')) {
+            return false;
+        }
         let identity_req = format!("{}:{}:{}", resource, name, verb);
 
         if additional_requirements.is_empty() {
@@ -1608,7 +1640,7 @@ mod tests {
     fn validate_entitlement_too_many_segments_points_at_encoding() {
         let err = Pattern::validate_entitlement("pages:a:b:read").unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("URL-encode"), "{msg}");
+        assert!(msg.contains("percent-encode"), "{msg}");
         assert!(msg.contains("\"pages:a:b:read\""), "{msg}");
     }
 

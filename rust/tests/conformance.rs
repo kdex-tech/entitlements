@@ -129,8 +129,38 @@ fn conformance_validate() {
 #[test]
 fn conformance_encode() {
     for row in rows("encode") {
-        assert_eq!(encode_resource_name(&s(&row["input"])), s(&row["expect"]), "encode/{:?}", row["input"]);
+        let got = encode_resource_name(&s(&row["input"]));
+        if row.get("error").and_then(Value::as_bool) == Some(true) {
+            assert!(got.is_err(), "encode/{:?}: expected an error, got {got:?}", row["input"]);
+        } else {
+            assert_eq!(got.ok(), Some(s(&row["expect"])), "encode/{:?}", row["input"]);
+        }
     }
+}
+
+#[test]
+fn conformance_verify_resource() {
+    for row in rows("verify_resource") {
+        let c = checker(row["strict"].as_bool().unwrap());
+        let got = c.verify_resource(
+            &bag(strings(&row["held"])),
+            &s(&row["resource"]),
+            &s(&row["resource_name"]),
+            &s(&row["verb"]),
+            &vec![],
+        );
+        assert_eq!(got, row["expect"].as_bool().unwrap(), "verify_resource/{}", row["name"]);
+    }
+}
+
+#[test]
+fn public_predicates_see_contexts() {
+    let p = Pattern::parse("vector_stores:{vs}@tags:a:read");
+    assert!(p.has_placeholder(), "a context placeholder is a placeholder");
+    assert!(p.placeholder().is_none(), "placeholder() still reports the resourceName only");
+    let w = Pattern::parse("vector_stores:*@tags:a:read");
+    assert!(w.has_wildcard_name(), "a context wildcard is a wildcard name");
+    assert!(!w.is_wildcard_name(), "is_wildcard_name() still reports the resourceName only");
 }
 
 #[test]

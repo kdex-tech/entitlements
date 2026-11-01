@@ -134,8 +134,11 @@ Held-side placeholders are meaningless and are treated as literal text.
   is an error here.
 - **Contexts.** Every placeholder in a requirement — its `resourceName` and each
   context name (`vector_stores:{vector_store_id}@tags:{tag}:read`) — is bound,
-  under the same rules: unbound is an error, and `""`, `*` or a value
-  containing `:` is an error. A bound value may contain `@`; the last-`@` rule
+  under the same rules: unbound is an error, and `""`, `*`, a value
+  containing `:`, or a value that is itself a `{placeholder}` is an error. The
+  last keeps the ports identical: Go and TypeScript construct the bound pattern
+  directly, so `{x}` would stay a literal, while Rust and Python re-parse it and
+  would read a placeholder. A bound value may contain `@`; the last-`@` rule
   re-parses it correctly in the ports that re-emit strings.
 
 Binding operates on whatever each port's verification consumes: the pre-parsed
@@ -164,7 +167,8 @@ A `:` inside a resourceName or context name would be misread as a segment separa
 
 - `encodeResourceName(name)` writes each must-encode byte of the name's UTF-8 encoding as `%XX` with **upper-case** hex, and leaves every other byte raw, including `/`, `@` and `*`.
 - A name that is exactly `*` encodes as `%2A`, so a literal name can never become a wildcard.
-- `isCanonicalResourceName(s)` is true iff `s` percent-decodes cleanly (every `%` is followed by two hex digits) and `encodeResourceName(decoded) == s`. So `vis%3Amembers` is canonical; `vis%3amembers` (lower-case hex), `a%2Fb` (over-encoded) and `*` (a wildcard, not a name) are not.
+- The empty name has no encoding (it would be the wildcard spelling), and neither does a string that is not well-formed Unicode (it has no UTF-8 form, and mapping it to U+FFFD would let two names share one grant). `encodeResourceName` rejects both: Go returns `ErrInvalidResourceName`, Rust `InvalidResourceNameError`, Python raises `InvalidResourceNameError` (a `ValueError`), TypeScript throws `InvalidResourceNameError`.
+- `isCanonicalResourceName(s)` is true iff `s` percent-decodes cleanly (every `%` is followed by two hex digits) to a non-empty, well-formed UTF-8 name and `encodeResourceName(decoded) == s`. So `vis%3Amembers` is canonical; `vis%3amembers` (lower-case hex), `a%2Fb` (over-encoded), `%FF` (not UTF-8), `""` and `*` (wildcards, not names) are not.
 
 Go `EncodeResourceName` / `IsCanonicalResourceName`, Rust and Python `encode_resource_name` / `is_canonical_resource_name`, TypeScript `encodeResourceName` / `isCanonicalResourceName`. Validation enforces canonical encoding only on contextual strings (see *Validation*).
 
@@ -347,6 +351,7 @@ Use anonymous entitlements for grants that should only widen the unauthenticated
 A specialized verification that automatically adds an "identity requirement" for a specific resource instance:
 - Identity Requirement: `<resource>:<encodedResourceName>:<verb>` (default verb is `read`).
 - User must satisfy this identity requirement AND the provided additional requirements.
+- The identity never carries a context. A `resource`, `resourceName` or `verb` containing `:` is rejected (Go returns an error, TypeScript throws, Rust and Python deny): joined into the identity it would re-split into another shape, and since 0.7.0 possibly into a contextual pattern on a different resource type (`files` + `a@secrets:prod` would read as `secrets:prod` in context `files:a`).
 
 ## Implementation Requirements
 - **Performance**: Implementations should prioritize performance, potentially using pattern interning/caching and pre-parsing of entitlements and requirements.
@@ -355,4 +360,4 @@ A specialized verification that automatically adds an "identity requirement" for
 - **Parse once, verify many**: Every port exposes a pre-parsed entitlements bag (Go `ParseEntitlements` / `VerifyParsedEntitlements`, Rust `parse_entitlements` / `verify_parsed_entitlements`, Python `parse_entitlements` / `verify_parsed_entitlements`, TypeScript `parseEntitlements` / `verifyParsedEntitlements`), so a caller checking many requirements against one caller parses the bag once.
 
 ## Conformance
-`conformance/contextual.json` is normative. Every port runs every row of it — matching, dominance, compaction, binding, the wildcard inventory, validation, encoding and the canonical check — and must produce the expected result. A disagreement between this document and the vectors is a bug in one of them; fix both together.
+`conformance/contextual.json` is normative. Every port runs every row of it — matching, dominance, compaction, binding, the wildcard inventory, validation, encoding, the canonical check and resource-specific verification — and must produce the expected result. A disagreement between this document and the vectors is a bug in one of them; fix both together.

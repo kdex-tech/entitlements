@@ -131,13 +131,9 @@ func (ec *EntitlementsChecker) CalculateResourceRequirements(
 	requirements Requirements,
 	verbs ...string,
 ) (Requirements, error) {
-	if resource == "" || resourceName == "" {
-		return nil, fmt.Errorf("resource and resourceName must not be empty")
-	}
-
-	verb := "read"
-	if len(verbs) > 0 && verbs[0] != "" {
-		verb = verbs[0]
+	verb, err := identityVerb(resource, resourceName, verbs)
+	if err != nil {
+		return nil, err
 	}
 
 	// In order for pattern matching to work we need to create and add an identity requirement.
@@ -161,6 +157,27 @@ func (ec *EntitlementsChecker) CalculateResourceRequirements(
 	}
 
 	return newRequirements, nil
+}
+
+// identityVerb validates the parts of an identity requirement and returns its
+// verb ("read" unless one is given). The identity is assembled as
+// "<resource>:<resourceName>:<verb>", so a ':' in any part would re-split it
+// into another shape: before 0.7.0 an opaque string that matched nothing, and
+// since then possibly a contextual pattern on a different resource type
+// ("files" + "a@secrets:prod" reads as secrets:prod in context files:a). Such
+// a part is rejected, as an empty resource or resourceName always was.
+func identityVerb(resource, resourceName string, verbs []string) (string, error) {
+	if resource == "" || resourceName == "" {
+		return "", fmt.Errorf("resource and resourceName must not be empty")
+	}
+	verb := "read"
+	if len(verbs) > 0 && verbs[0] != "" {
+		verb = verbs[0]
+	}
+	if strings.Contains(resource, ":") || strings.Contains(resourceName, ":") || strings.Contains(verb, ":") {
+		return "", fmt.Errorf("resource, resourceName and verb must not contain ':'; encode the name with EncodeResourceName")
+	}
+	return verb, nil
 }
 
 // ParseEntitlements converts a raw Entitlements map into ParsedEntitlements for
@@ -384,8 +401,8 @@ func (ec *EntitlementsChecker) VerifyResourceEntitlements(
 	requirements Requirements,
 	verbs ...string,
 ) (bool, error) {
-	if resource == "" || resourceName == "" {
-		return false, fmt.Errorf("resource and resourceName must not be empty")
+	if _, err := identityVerb(resource, resourceName, verbs); err != nil {
+		return false, err
 	}
 
 	parsedEntitlements := ec.ParseEntitlements(entitlements)
@@ -407,13 +424,9 @@ func (ec *EntitlementsChecker) VerifyResourceParsedEntitlements(
 	parsedRequirements ParsedRequirements,
 	verbs ...string,
 ) (bool, error) {
-	if resource == "" || resourceName == "" {
-		return false, fmt.Errorf("resource and resourceName must not be empty")
-	}
-
-	verb := "read"
-	if len(verbs) > 0 && verbs[0] != "" {
-		verb = verbs[0]
+	verb, err := identityVerb(resource, resourceName, verbs)
+	if err != nil {
+		return false, err
 	}
 
 	identity := resource + ":" + resourceName + ":" + verb
@@ -713,7 +726,7 @@ func (r InvalidEntitlementReason) detail() string {
 	case InvalidEntitlementCharacter:
 		return "must not contain whitespace or control characters"
 	case InvalidEntitlementTooManySegments:
-		return "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName"
+		return "more than 3 ':'-separated segments outside the contextual form; percent-encode any ':' inside a name (see EncodeResourceName)"
 	case InvalidEntitlementEmptyResource:
 		return "resource must not be empty"
 	case InvalidEntitlementEmptyVerb:

@@ -92,6 +92,18 @@ export type InvalidEntitlementReason =
   | "placeholder"
   | "non_canonical_encoding";
 
+/**
+ * Thrown by `encodeResourceName` for a name with no canonical encoding: the
+ * empty name, which would encode to the wildcard spelling, and a string that
+ * is not well-formed Unicode (a lone surrogate), which has no UTF-8 form.
+ */
+export class InvalidResourceNameError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidResourceNameError";
+  }
+}
+
 /** Thrown by `validateEntitlement`: the offending string and why. */
 export class InvalidEntitlementError extends Error {
   constructor(
@@ -110,7 +122,7 @@ const INVALID_ENTITLEMENT_DETAIL: Record<InvalidEntitlementReason, string> = {
   empty: "must not be empty",
   invalid_character: "must not contain whitespace or control characters",
   too_many_segments:
-    "more than 3 ':'-separated segments; URL-encode any ':' inside a resourceName",
+    "more than 3 ':'-separated segments outside the contextual form; percent-encode any ':' inside a name (see encodeResourceName)",
   invalid_context:
     "context must be <resource>:<name>@ with a non-empty resource and name; use * for any name",
   empty_resource: "resource must not be empty",
@@ -201,7 +213,7 @@ function splitContexts(parts: string[]): { contexts: PatternContext[]; resource:
 function contextCovers(held: PatternContext[], req: PatternContext[]): boolean {
   let j = 0;
   for (const h of held) {
-    while (j < req.length && !(h.resource === req[j]!.resource && (isWildcardName(h.name) || h.name === req[j]!.name))) {
+    while (j < req.length && !pairCovers(h, req[j]!)) {
       j++;
     }
     if (j === req.length) return false;
@@ -210,13 +222,18 @@ function contextCovers(held: PatternContext[], req: PatternContext[]): boolean {
   return true;
 }
 
+/** A wildcard context name counts on the held side only. */
+function pairCovers(h: PatternContext, r: PatternContext): boolean {
+  return h.resource === r.resource && (isWildcardName(h.name) || h.name === r.name);
+}
+
 /** Whether the resourceName or any context name is a wildcard. */
 function hasWildcardName(p: EntitlementPattern): boolean {
   return p.isPattern && (isWildcardName(p.resourceName) || p.contexts.some((c) => isWildcardName(c.name)));
 }
 
 /** Whether the resourceName or any context name is a {placeholder}. */
-function hasAnyPlaceholder(p: EntitlementPattern): boolean {
+function hasPlaceholder(p: EntitlementPattern): boolean {
   return p.placeholder !== "" || p.contexts.some((c) => c.placeholder !== "");
 }
 
@@ -425,12 +442,15 @@ export function compact(entitlements: string[]): string[] {
 
 /**
  * Throws InvalidEntitlementError unless `s` is a well-formed HELD entitlement:
- * an opaque scope (no ':'), <resource>:<verb>, or
- * <resource>:<resourceName>:<verb>. Reports the first failed check, in this
- * order: empty; a control (Cc) or White_Space character, or an unpaired
- * surrogate; more than 3 segments; an empty resource; an empty verb; a
- * {placeholder} resourceName. An empty resourceName stays legal
- * ("apitokens::mint"), as do wildcards and the verb "all".
+ * an opaque scope (no ':'), <resource>:<verb>,
+ * <resource>:<resourceName>:<verb>, or the contextual form. Reports the first
+ * failed check, in this order: empty; a control (Cc) or White_Space character,
+ * or an unpaired surrogate; more than 3 segments and not contextual; an invalid
+ * context; an empty resource; an empty verb; a {placeholder} resourceName or
+ * context name; a non-canonical name in a
+ * contextual form. An empty resourceName stays legal ("apitokens::mint"), as
+ * do wildcards and the verb "all". Strings of at most 3 segments get no new
+ * rejections in 0.7.0.
  *
  * Verification parses leniently on purpose: a malformed string becomes an
  * opaque scope or a pattern that never matches. This is the strict
@@ -448,7 +468,8 @@ export function validateEntitlement(s: string): void {
 /**
  * validateEntitlement for a REQUIREMENT string: the same checks, in the same
  * order, with the same reason codes, except that a {placeholder} resourceName
- * is legal -- on the requirement side it is the hole bindRequirements fills.
+ * or context name is legal -- on the requirement side it is the hole
+ * bindRequirements fills.
  * Use it to check a requirement declared in configuration before relying on it.
  */
 export function validateRequirement(s: string): void {
@@ -505,6 +526,9 @@ function validateContextual(
 
 const HEX = "0123456789ABCDEF";
 
+/** In a /u regex a paired surrogate is one code point, so only a lone one matches. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
 /** The canonical must-encode byte set: controls and space, '%', ':', '{', '}', DEL, and every non-ASCII byte. */
 function mustEncode(b: number): boolean {
   return b <= 0x20 || b === 0x25 || b === 0x3a || b === 0x7b || b === 0x7d || b >= 0x7f;
@@ -523,20 +547,26 @@ function encodeBytes(bytes: Uint8Array | number[]): string {
  * Encoding): each must-encode byte of the name's UTF-8 form becomes %XX with
  * upper-case hex, and every other byte, including '/', '@' and '*', stays raw.
  * A name that is exactly "*" encodes as "%2A", so a literal can never become a
- * wildcard.
+ * wildcard. Throws InvalidResourceNameError for the empty name and for a
+ * string that is not well-formed Unicode.
  *
  * The library never decodes a name: matching compares bytes, so every writer
  * of a grant or requirement must produce this form.
  */
 export function encodeResourceName(name: string): string {
+  if (name === "") throw new InvalidResourceNameError("resource name must be non-empty");
+  if (LONE_SURROGATE.test(name)) {
+    throw new InvalidResourceNameError(`resource name ${JSON.stringify(name)} is not well-formed Unicode`);
+  }
   if (name === "*") return "%2A";
   return encodeBytes(new TextEncoder().encode(name));
 }
 
 /**
  * Whether `s` is exactly what `encodeResourceName` produces for some name: it
- * percent-decodes cleanly and re-encodes to itself. A wildcard ("*") is not a
- * name, so it is not canonical; "%2A" is.
+ * percent-decodes cleanly to a non-empty, well-formed UTF-8 name and re-encodes
+ * to itself. A wildcard ("*" or "") is not a name, so it is not canonical;
+ * "%2A" is.
  */
 export function isCanonicalResourceName(s: string): boolean {
   const raw = new TextEncoder().encode(s);
@@ -551,8 +581,11 @@ export function isCanonicalResourceName(s: string): boolean {
     decoded.push(parseInt(pair, 16));
     i += 2;
   }
-  if (decoded.length === 1 && decoded[0] === 0x2a) return s === "%2A";
-  return encodeBytes(decoded) === s;
+  try {
+    return encodeResourceName(new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(decoded))) === s;
+  } catch {
+    return false;
+  }
 }
 
 function isAnonymousCallerPatterns(
@@ -564,6 +597,26 @@ function isAnonymousCallerPatterns(
     if ((patterns[k]?.length ?? 0) > 0) return false;
   }
   return true;
+}
+
+/**
+ * Validates the parts of an identity requirement and returns it. The identity
+ * is assembled as "<resource>:<resourceName>:<verb>", so a ':' in any part
+ * would re-split it into another shape: before 0.7.0 an opaque string that
+ * matched nothing, and since then possibly a contextual pattern on a different
+ * resource type ("files" + "a@secrets:prod" reads as secrets:prod in context
+ * files:a). Such a part is rejected, as an empty resource or resourceName
+ * always was.
+ */
+function identityRequirement(resource: string, resourceName: string, verb: string | undefined): string {
+  if (resource === "" || resourceName === "") {
+    throw new Error("resource and resourceName must not be empty");
+  }
+  const effectiveVerb = verb && verb !== "" ? verb : "read";
+  if (resource.includes(":") || resourceName.includes(":") || effectiveVerb.includes(":")) {
+    throw new Error("resource, resourceName and verb must not contain ':'; encode the name with encodeResourceName");
+  }
+  return `${resource}:${resourceName}:${effectiveVerb}`;
 }
 
 export class EntitlementsChecker {
@@ -682,7 +735,7 @@ export class EntitlementsChecker {
       const newSet: Record<string, EntitlementPattern[]> = {};
       for (const [scheme, list] of Object.entries(set)) {
         newSet[scheme] = list.map((p) => {
-          if (!hasAnyPlaceholder(p)) return p;
+          if (!hasPlaceholder(p)) return p;
           const bindName = (name: string, key: string): string => {
             if (key === "") return name;
             const v = binding[key];
@@ -698,7 +751,7 @@ export class EntitlementsChecker {
             // the wrong shape there and become opaque. Rejecting the colon here
             // as well is what keeps all four ports identical. Fail like an
             // unbound placeholder in every case.
-            if (isWildcardName(v) || v.includes(":")) {
+            if (isWildcardName(v) || v.includes(":") || placeholderKey(v) !== "") {
               throw new InvalidBoundValueError(
                 `bound value must not be empty, a wildcard, or contain ':': "${key}" bound to "${v}" in requirement "${p.raw}"`,
               );
@@ -740,12 +793,7 @@ export class EntitlementsChecker {
     requirements: Requirements,
     verb?: string,
   ): Requirements {
-    if (resource === "" || resourceName === "") {
-      throw new Error("resource and resourceName must not be empty");
-    }
-
-    const effectiveVerb = verb && verb !== "" ? verb : "read";
-    const identity = `${resource}:${resourceName}:${effectiveVerb}`;
+    const identity = identityRequirement(resource, resourceName, verb);
 
     if (requirements.length === 0) {
       return [{ [this.defaultScheme]: [identity] }];
@@ -772,21 +820,21 @@ export class EntitlementsChecker {
 
   /** Pre-parse a `Requirements` array for reuse. */
   parseRequirements(requirements: Requirements): ParsedRequirements {
-    let hasPlaceholder = false;
+    let anyPlaceholder = false;
     const patterns = requirements.map((req) => {
       const next: Record<string, EntitlementPattern[]> = {};
       for (const [scheme, list] of Object.entries(req)) {
         next[scheme] = list.map((s) => {
           const p = this.parsePattern(s);
-          if (hasAnyPlaceholder(p)) {
-            hasPlaceholder = true;
+          if (hasPlaceholder(p)) {
+            anyPlaceholder = true;
           }
           return p;
         });
       }
       return next;
     });
-    return { patterns, hasPlaceholder };
+    return { patterns, hasPlaceholder: anyPlaceholder };
   }
 
   /**
@@ -834,9 +882,7 @@ export class EntitlementsChecker {
     requirements: Requirements,
     verb?: string,
   ): boolean {
-    if (resource === "" || resourceName === "") {
-      throw new Error("resource and resourceName must not be empty");
-    }
+    identityRequirement(resource, resourceName, verb);
     return this.verifyResourceParsedEntitlements(
       resource,
       resourceName,
@@ -854,13 +900,7 @@ export class EntitlementsChecker {
     requirements: ParsedRequirements,
     verb?: string,
   ): boolean {
-    if (resource === "" || resourceName === "") {
-      throw new Error("resource and resourceName must not be empty");
-    }
-
-    const effectiveVerb = verb && verb !== "" ? verb : "read";
-    const identity = `${resource}:${resourceName}:${effectiveVerb}`;
-    const parsedIdentity = this.parsePattern(identity);
+    const parsedIdentity = this.parsePattern(identityRequirement(resource, resourceName, verb));
 
     const list = entitlements.patterns[this.defaultScheme] ?? [];
     const isAnonymous = isAnonymousCallerPatterns(entitlements.patterns);
@@ -890,7 +930,7 @@ export class EntitlementsChecker {
     if (
       this.strictRequirements &&
       requirement.isPattern &&
-      (hasAnyPlaceholder(requirement) || hasWildcardName(requirement))
+      (hasPlaceholder(requirement) || hasWildcardName(requirement))
     ) {
       return false;
     }
