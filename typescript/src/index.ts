@@ -257,9 +257,11 @@ export interface ParsedRequirements {
 
 const MAX_CACHE_SIZE = 10_000;
 /**
- * Longest pattern (in UTF-16 code units) that is interned. Patterns can be
- * caller-supplied, so longer ones are parsed uncached and cannot pin
- * unbounded memory in the cache.
+ * Longest pattern, in UTF-16 code units (`string.length`), that is interned.
+ * Go counts the same 512 in bytes, so a non-ASCII TS key can be up to three
+ * times Go's byte size; memory stays bounded (10,000 keys x 512 units).
+ * Patterns can be caller-supplied, so longer ones are parsed uncached and
+ * cannot pin unbounded memory in the cache.
  */
 const MAX_INTERN_KEY_LEN = 512;
 
