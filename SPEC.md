@@ -355,6 +355,7 @@ A specialized verification that automatically adds an "identity requirement" for
 
 ## Implementation Requirements
 - **Performance**: Implementations should prioritize performance, potentially using pattern interning/caching and pre-parsing of entitlements and requirements.
+  - Patterns can be caller-supplied, so interning is bounded by entry count (10,000) **and** key length (512): a longer pattern is parsed uncached. Once the cache is full, a miss parses uncached without taking an exclusive lock. Parse results are identical whether cached or not. (Go and TypeScript intern; Rust and Python parse on every call and need no bound.)
 - **Coverage**: Maintain >80% test coverage.
 - **Concurrency**: The entitlements checker should be thread-safe for concurrent verification calls.
 - **Parse once, verify many**: Every port exposes a pre-parsed entitlements bag (Go `ParseEntitlements` / `VerifyParsedEntitlements`, Rust `parse_entitlements` / `verify_parsed_entitlements`, Python `parse_entitlements` / `verify_parsed_entitlements`, TypeScript `parseEntitlements` / `verifyParsedEntitlements`), so a caller checking many requirements against one caller parses the bag once.

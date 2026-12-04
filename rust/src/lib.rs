@@ -662,6 +662,9 @@ pub struct ParsedEntitlements {
 }
 
 /// The main entitlements checker.
+///
+/// Patterns are parsed on every call and never interned, so caller-supplied
+/// strings cannot pin memory or contend on a lock (SPEC.md, Performance).
 pub struct EntitlementsChecker {
     anonymous_entitlements: Vec<Pattern>,
     base_entitlements: Vec<Pattern>,
@@ -1662,6 +1665,34 @@ mod tests {
                 Err(InvalidEntitlementError { entitlement: s.to_string(), reason: want }),
                 "{s:?}"
             );
+        }
+    }
+
+    // This port does not intern patterns, so there is no cache to bound. Parity
+    // with the interning ports: an over-length pattern, and more distinct
+    // patterns than their cache holds, verify exactly as short ones do.
+    #[test]
+    fn test_over_length_pattern_verifies() {
+        let checker = EntitlementsChecker::new(vec![], "bearer".to_string());
+        let long = format!("pages:{}:read", "a".repeat(512));
+        let held: Entitlements = HashMap::from([("bearer".to_string(), vec![long.clone()])]);
+        let req = |s: &str| -> Requirements { vec![HashMap::from([("bearer".to_string(), vec![s.to_string()])])] };
+        assert!(checker.verify(&held, &req(&long)));
+        assert!(!checker.verify(&held, &req("pages:other:read")));
+        let wildcard: Entitlements = HashMap::from([("bearer".to_string(), vec!["pages::read".to_string()])]);
+        assert!(checker.verify(&wildcard, &req(&long)));
+    }
+
+    #[test]
+    fn test_many_distinct_patterns_verify() {
+        let checker = EntitlementsChecker::new(vec![], "bearer".to_string());
+        for i in 0..10_050 {
+            let s = format!("pages:p{i}:write");
+            let held: Entitlements = HashMap::from([("bearer".to_string(), vec![s.clone()])]);
+            let ok: Requirements = vec![HashMap::from([("bearer".to_string(), vec![s])])];
+            let other: Requirements = vec![HashMap::from([("bearer".to_string(), vec![format!("pages:p{i}:read")])])];
+            assert!(checker.verify(&held, &ok));
+            assert!(!checker.verify(&held, &other));
         }
     }
 }

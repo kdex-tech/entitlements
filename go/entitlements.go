@@ -15,6 +15,10 @@ import (
 const (
 	// maxCacheSize prevents the interning cache from growing indefinitely.
 	maxCacheSize = 10000
+	// maxInternKeyLen is the longest pattern, in bytes, that is interned.
+	// Longer patterns are parsed uncached so caller-supplied strings cannot
+	// pin unbounded memory in the cache.
+	maxInternKeyLen = 512
 )
 
 // Entitlements is a map where keys are security schemes (e.g., "bearer", "oauth2")
@@ -63,6 +67,7 @@ type EntitlementsChecker struct {
 	anonymousPatterns   []entitlementPattern
 	basePatterns        []entitlementPattern
 	cache               map[string]entitlementPattern
+	cacheCap            int // maxCacheSize; lowered by tests only
 	defaultScheme       string
 	grantReadyByDefault bool
 	log                 *logr.Logger
@@ -88,6 +93,7 @@ func NewEntitlementsChecker(
 
 	ec := &EntitlementsChecker{
 		cache:               make(map[string]entitlementPattern),
+		cacheCap:            maxCacheSize,
 		defaultScheme:       defaultScheme,
 		grantReadyByDefault: grantReadyByDefault,
 	}
@@ -535,9 +541,16 @@ func (ec *EntitlementsChecker) hasParsedEntitlement(entitlementList []entitlemen
 }
 
 func (ec *EntitlementsChecker) parsePattern(s string) entitlementPattern {
-	// 1. Check the interning cache first
+	// Patterns can be caller-supplied, so interning is bounded by key length
+	// as well as entry count: an over-length key is parsed uncached.
+	if len(s) > maxInternKeyLen {
+		return parse(s)
+	}
+
+	// 1. Check the interning cache, and whether it has room, under the read lock.
 	ec.mu.RLock()
 	p, ok := ec.cache[s]
+	full := len(ec.cache) >= ec.cacheCap
 	ec.mu.RUnlock()
 	if ok {
 		return p
@@ -545,10 +558,16 @@ func (ec *EntitlementsChecker) parsePattern(s string) entitlementPattern {
 
 	p = parse(s)
 
-	// 2. Store in cache if there is room
+	// 2. A full cache never shrinks, so a miss parses uncached without taking
+	// the write lock; misses would otherwise serialize on it.
+	if full {
+		return p
+	}
+
+	// 3. Re-check under the write lock before inserting (double-checked).
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
-	if len(ec.cache) < maxCacheSize {
+	if len(ec.cache) < ec.cacheCap {
 		ec.cache[s] = p
 	}
 	return p

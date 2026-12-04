@@ -551,3 +551,24 @@ def test_validate_requirement_malformed(s, want):
     with pytest.raises(InvalidEntitlementError) as ei:
         validate_requirement(s)
     assert ei.value.reason == want
+
+
+# This port does not intern patterns, so there is no cache to bound. Parity
+# with the interning ports: an over-length pattern, and more distinct patterns
+# than their cache holds, verify exactly as short ones do.
+def test_over_length_pattern_verifies():
+    checker = EntitlementsChecker([], "bearer")
+    long = "pages:" + "a" * 512 + ":read"
+    held = {"bearer": [long]}
+    assert checker.verify(held, [{"bearer": [long]}])
+    assert not checker.verify(held, [{"bearer": ["pages:other:read"]}])
+    assert checker.verify({"bearer": ["pages::read"]}, [{"bearer": [long]}])
+
+
+def test_many_distinct_patterns_verify():
+    checker = EntitlementsChecker([], "bearer")
+    for i in range(10_050):
+        s = f"pages:p{i}:write"
+        held = {"bearer": [s]}
+        assert checker.verify(held, [{"bearer": [s]}])
+        assert not checker.verify(held, [{"bearer": [f"pages:p{i}:read"]}])

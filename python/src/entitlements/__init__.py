@@ -509,6 +509,9 @@ class ParsedEntitlements:
 
 
 class EntitlementsChecker:
+    """Patterns are parsed on every call and never interned, so caller-supplied
+    strings cannot pin memory or contend on a lock (SPEC.md, Performance)."""
+
     def __init__(self, anonymous_entitlements: Optional[List[str]] = None, default_scheme: str = "bearer"):
         self._anonymous_patterns: List[Pattern] = [
             Pattern.parse(s) for s in (anonymous_entitlements or [])

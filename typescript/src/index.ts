@@ -256,6 +256,12 @@ export interface ParsedRequirements {
 }
 
 const MAX_CACHE_SIZE = 10_000;
+/**
+ * Longest pattern (in UTF-16 code units) that is interned. Patterns can be
+ * caller-supplied, so longer ones are parsed uncached and cannot pin
+ * unbounded memory in the cache.
+ */
+const MAX_INTERN_KEY_LEN = 512;
 
 function matches(ep: EntitlementPattern, req: EntitlementPattern): boolean {
   // Exact match is always the fastest path.
@@ -626,6 +632,8 @@ export class EntitlementsChecker {
   private basePatterns: EntitlementPattern[] = [];
   private strictRequirements = false;
   private readonly cache = new Map<string, EntitlementPattern>();
+  /** MAX_CACHE_SIZE; lowered by tests only. */
+  private cacheCap = MAX_CACHE_SIZE;
 
   constructor(
     anonymousEntitlements: readonly string[] | undefined,
@@ -954,6 +962,12 @@ export class EntitlementsChecker {
   }
 
   private parsePattern(s: string): EntitlementPattern {
+    // Interning is bounded by key length as well as entry count: an
+    // over-length key is parsed uncached.
+    if (s.length > MAX_INTERN_KEY_LEN) {
+      return parsePattern(s);
+    }
+
     const cached = this.cache.get(s);
     if (cached !== undefined) {
       return cached;
@@ -961,7 +975,7 @@ export class EntitlementsChecker {
 
     const p = parsePattern(s);
 
-    if (this.cache.size < MAX_CACHE_SIZE) {
+    if (this.cache.size < this.cacheCap) {
       this.cache.set(s, p);
     }
     return p;
