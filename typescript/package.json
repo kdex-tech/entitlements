@@ -33,12 +33,11 @@
   "author": "KDex Tech",
   "license": "Apache-2.0",
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com",
     "access": "public"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kdex-tech/kdex-entitlements.git",
+    "url": "git+https://github.com/kdex-tech/entitlements.git",
     "directory": "typescript"
   },
   "engines": {

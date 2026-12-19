@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `go/` — Go module `github.com/kdex-tech/entitlements/go` (the canonical reference; other ports follow its structure and naming)
 - `rust/` — crate `kdex-entitlements` (published to crates.io)
 - `python/` — package `kdex-entitlements` (published to PyPI, src layout under `src/entitlements/`)
-- `typescript/` — `@kdex-tech/entitlements` (published to GitHub Packages, ESM-only)
+- `typescript/` — `@kdex-tech/entitlements` (published to registry.npmjs.org and GitHub Packages, ESM-only)
 
 All four implement the spec in `SPEC.md`. That spec is the contract — when changing behavior, update `SPEC.md` first if the semantics shift, then mirror the change across **all four** implementations and their tests. Drift between ports is a bug.
 
@@ -72,7 +72,7 @@ CI (`.github/workflows/ci.yml`) runs all four language test jobs on every push/P
 2. Pushes a parallel `go/vX.Y.Z` tag at the same SHA (required for Go subdir module resolution).
 3. Publishes the Rust crate (rewriting `Cargo.toml` version inline from the tag).
 4. Builds + uploads the Python package via twine (uses `SETUPTOOLS_SCM_PRETEND_VERSION` from the tag, strips the leading `v`).
-5. `npm version --no-git-tag-version <ver>` + `npm publish` for TypeScript.
+5. `npm version --no-git-tag-version <ver>` + `npm publish` for TypeScript, to GitHub Packages and then to registry.npmjs.org (with provenance; skipped when the `NPM_TOKEN` secret is unset, like `CARGO_REGISTRY_TOKEN` / `PYPI_API_TOKEN`). The package.json carries no `publishConfig.registry`: each step's npmrc picks the registry.
 
 The `VERSION` file at the repo root records the most recently released version. Tag releases as `v<VERSION>` (e.g. `v0.1.24`); the absence of a `v` prefix on `VERSION` itself is intentional.
 

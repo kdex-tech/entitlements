@@ -24,6 +24,7 @@ defaults:
 permissions:
   packages: write
   contents: write # Needed for GitHub releases
+  id-token: write # npm provenance for the registry.npmjs.org publish
 
 jobs:
   test-go:
@@ -222,3 +223,22 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           npm publish
+
+      - name: Publish TypeScript Package to npmjs
+        working-directory: ./typescript
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # The public registry, so consumers (generated nodejs functions,
+          # in-cluster codegen and kpack builds) install with a plain
+          # `npm install` and no token, like crates.io and PyPI for the other
+          # ports. A dedicated userconfig maps the @kdex-tech scope to npmjs
+          # for this publish only; the GitHub Packages publish above keeps
+          # the .npmrc setup-node wrote.
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "NPM_TOKEN is not set. Skipping registry.npmjs.org publish."
+            exit 0
+          fi
+          NPMRC="$RUNNER_TEMP/npmjs.npmrc"
+          printf '@kdex-tech:registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n' > "$NPMRC"
+          npm publish --userconfig "$NPMRC" --registry https://registry.npmjs.org/ --access public --provenance
