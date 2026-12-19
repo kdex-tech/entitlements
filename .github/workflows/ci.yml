@@ -224,7 +224,7 @@ jobs:
           npm run build
           npm publish
 
-      - name: Publish TypeScript Package to npmjs
+      - name: Stage TypeScript Package on npmjs
         working-directory: ./typescript
         env:
           NPM_TOKEN: ${{ secrets.KDEXTECH_PUBLISH_TOKEN }}
@@ -239,6 +239,11 @@ jobs:
             echo "KDEXTECH_PUBLISH_TOKEN is not set. Skipping registry.npmjs.org publish."
             exit 0
           fi
+          # Staged publishing (npm >= 11.15.0): the token can only stage, and a
+          # maintainer approves the version with 2FA on npmjs.com or with
+          # `npm stage approve <id>`. Node 22's bundled npm is older.
+          npm install -g npm@^12.2.3 --no-audit --no-fund
           NPMRC="$RUNNER_TEMP/npmjs.npmrc"
           printf '@kdex-tech:registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n' > "$NPMRC"
-          npm publish --userconfig "$NPMRC" --registry https://registry.npmjs.org/ --access public --provenance
+          npm stage publish --userconfig "$NPMRC" --registry https://registry.npmjs.org/ --access public --provenance
+          echo "Staged @kdex-tech/entitlements@${GITHUB_REF#refs/tags/v}: approve it on npmjs.com (Staged Packages) or with npm stage approve."
