@@ -227,7 +227,7 @@ jobs:
       - name: Publish TypeScript Package to npmjs
         working-directory: ./typescript
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.KDEXTECH_PUBLISH_TOKEN }}
         run: |
           # The public registry, so consumers (generated nodejs functions,
           # in-cluster codegen and kpack builds) install with a plain
@@ -236,7 +236,7 @@ jobs:
           # for this publish only; the GitHub Packages publish above keeps
           # the .npmrc setup-node wrote.
           if [ -z "$NPM_TOKEN" ]; then
-            echo "NPM_TOKEN is not set. Skipping registry.npmjs.org publish."
+            echo "KDEXTECH_PUBLISH_TOKEN is not set. Skipping registry.npmjs.org publish."
             exit 0
           fi
           NPMRC="$RUNNER_TEMP/npmjs.npmrc"

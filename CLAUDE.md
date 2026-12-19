@@ -72,7 +72,7 @@ CI (`.github/workflows/ci.yml`) runs all four language test jobs on every push/P
 2. Pushes a parallel `go/vX.Y.Z` tag at the same SHA (required for Go subdir module resolution).
 3. Publishes the Rust crate (rewriting `Cargo.toml` version inline from the tag).
 4. Builds + uploads the Python package via twine (uses `SETUPTOOLS_SCM_PRETEND_VERSION` from the tag, strips the leading `v`).
-5. `npm version --no-git-tag-version <ver>` + `npm publish` for TypeScript, to GitHub Packages and then to registry.npmjs.org (with provenance; skipped when the `NPM_TOKEN` secret is unset, like `CARGO_REGISTRY_TOKEN` / `PYPI_API_TOKEN`). The package.json carries no `publishConfig.registry`: each step's npmrc picks the registry.
+5. `npm version --no-git-tag-version <ver>` + `npm publish` for TypeScript, to GitHub Packages and then to registry.npmjs.org (with provenance; skipped when the `KDEXTECH_PUBLISH_TOKEN` secret is unset, like `CARGO_REGISTRY_TOKEN` / `PYPI_API_TOKEN`). The package.json carries no `publishConfig.registry`: each step's npmrc picks the registry.
 
 The `VERSION` file at the repo root records the most recently released version. Tag releases as `v<VERSION>` (e.g. `v0.1.24`); the absence of a `v` prefix on `VERSION` itself is intentional.
 
